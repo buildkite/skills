@@ -33,10 +33,11 @@ bk configure
 
 ## Workflows
 
-Seven steering files in `steering/` cover the full surface area. Kiro loads each one automatically when a request matches its description:
+Eight steering files in `steering/` cover the full surface area. Kiro loads each one automatically when a request matches its description:
 
 - **`steering/pipelines.md`** — Pipeline YAML, step types, plugins, caching, parallelism, dynamic pipelines, matrix builds, conditionals, annotations, artifacts.
 - **`steering/migration.md`** — Converting from Jenkins, GitHub Actions, CircleCI, Bitbucket Pipelines, or GitLab CI with `bk pipeline convert`.
+- **`steering/build-failures.md`** — Diagnosing failed, failing, and stuck builds: job states, soft failures, log tools, failed tests, artifacts, and safe retries.
 - **`steering/preflight.md`** — Running CI builds against the local working tree before pushing.
 - **`steering/agent-runtime.md`** — `buildkite-agent` subcommands used inside job steps: annotate, artifact, meta-data, pipeline upload, oidc, lock, secret, redactor.
 - **`steering/cache.md`** — Buildkite Cache (preview): `buildkite-agent cache save/restore`, `.buildkite/cache.yml`, cache keys, fallbacks, registries, storage setup.

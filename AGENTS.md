@@ -9,6 +9,7 @@ Installed via `npx skills add buildkite/skills` or manually copied into agent sk
 skills/                              # All skills live here
   buildkite-pipelines/               # Journey — pipeline YAML, step types, caching, parallelism
   buildkite-migration/               # Journey — CI migration, bk pipeline convert, converting from GitHub Actions, Jenkins, CircleCI, Bitbucket, GitLab CI
+  buildkite-build-failures/          # Journey — diagnosing failed, failing, and stuck builds with MCP tools or bk
   buildkite-preflight/               # Cross-cutting — bk preflight against local uncommitted changes
   buildkite-agent-runtime/           # Cross-cutting — buildkite-agent subcommands in job steps
   buildkite-cache/                   # Cross-cutting — Buildkite Cache (preview): cache save/restore, .buildkite/cache.yml

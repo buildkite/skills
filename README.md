@@ -30,8 +30,8 @@ Search for **Buildkite Skills** in the Cursor Marketplace, or run `/add-plugin` 
 
 Recommended (one install): add the Buildkite **power** in the Powers panel, pointing at
 `github.com/buildkite/skills`. The root `POWER.md`, `mcp.json`, and `steering/`
-together give Kiro the Buildkite MCP server plus all seven workflows (pipelines,
-migration, preflight, agent-runtime, cache, CLI, API), loaded automatically when relevant.
+together give Kiro the Buildkite MCP server plus all eight workflows (pipelines,
+migration, build failures, preflight, agent-runtime, cache, CLI, API), loaded automatically when relevant.
 
 Alternatively, install individual workflows as Kiro **skills** via the Skills panel —
 each `skills/buildkite-*/` directory already conforms to the open Agent Skills standard.
@@ -50,6 +50,7 @@ cp -r skills/buildkite-cache .claude/skills/
 cp -r skills/buildkite-cli .claude/skills/
 cp -r skills/buildkite-api .claude/skills/
 cp -r skills/buildkite-migration .claude/skills/
+cp -r skills/buildkite-build-failures .claude/skills/
 
 # Cursor
 mkdir -p .cursor/skills
@@ -60,6 +61,7 @@ cp -r skills/buildkite-cache .cursor/skills/
 cp -r skills/buildkite-cli .cursor/skills/
 cp -r skills/buildkite-api .cursor/skills/
 cp -r skills/buildkite-migration .cursor/skills/
+cp -r skills/buildkite-build-failures .cursor/skills/
 ```
 
 ## Skills
@@ -72,6 +74,7 @@ Skills organized by what you are trying to accomplish.
 |-------|-----------|-------------|
 | **Pipelines** | [skills/buildkite-pipelines/](skills/buildkite-pipelines/SKILL.md) | Pipeline YAML, step types, plugins, caching, parallelism, dynamic pipelines, matrix builds, artifacts, hooks |
 | **Migration** | [skills/buildkite-migration/](skills/buildkite-migration/SKILL.md) | CI migration planning, converting from GitHub Actions, Jenkins, CircleCI, Bitbucket Pipelines, GitLab CI using `bk pipeline convert` |
+| **Build Failures** | [skills/buildkite-build-failures/](skills/buildkite-build-failures/SKILL.md) | Diagnosing failed, failing, and stuck builds from job states, logs, failed tests, and artifacts with the Buildkite MCP server or `bk` |
 
 ### Cross-Cutting Skills
 
