@@ -254,6 +254,7 @@ Each skill owns specific topics exclusively. Do not cover topics outside your bo
 | Buildkite Cache: `buildkite-agent cache save/restore`, `.buildkite/cache.yml`, cache keys and `fallback_limit`, cache registries and policies, `BUILDKITE_AGENT_CACHE_STORE_URL` | **buildkite-cache** | Reference only |
 | `bk build`, `bk job`, `bk pipeline`, `bk pipeline convert`, `bk secret`, `bk artifact`, `bk auth`, `bk cluster`, `bk package` commands | **buildkite-cli** | Reference only |
 | REST API endpoints, GraphQL schema/mutations, webhook setup, API authentication, pagination | **buildkite-api** | Reference only |
+| Diagnosing failed, failing, and stuck builds: job state semantics, soft-failure handling, MCP log tools, failure summaries, build comparison, whether to retry a failed job (not `retry:` YAML) | **buildkite-build-failures** | Reference only |
 | CI migration planning, `bk pipeline convert`, provider-specific concept mappings (GitHub Actions, Jenkins, CircleCI, Bitbucket, GitLab CI), pipeline best practices for converted pipelines | **buildkite-migration** | Reference only |
 
 **Artifact ambiguity:** The pipeline YAML for artifact upload/download belongs to

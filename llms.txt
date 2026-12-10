@@ -14,6 +14,10 @@ Topics: pipeline.yml, step types (command, wait, block, trigger, group, input), 
 Path: skills/buildkite-migration/SKILL.md
 Topics: CI migration planning, bk pipeline convert, converting from GitHub Actions, Jenkins, CircleCI, Bitbucket Pipelines, GitLab CI, vendor auto-detection, pipeline best practices for migrated pipelines
 
+### buildkite-build-failures
+Path: skills/buildkite-build-failures/SKILL.md
+Topics: failed builds, get_build_failure_summary, job states (broken, waiting_failed, expired, soft_failed), tail_logs, search_logs, read_logs, failed tests, flaky labels, compare_builds, retry_failed_jobs, stuck jobs, bk job log
+
 ## Cross-Cutting Skills
 
 ### buildkite-preflight

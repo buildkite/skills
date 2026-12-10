@@ -7,7 +7,7 @@
     {
       "name": "buildkite",
       "source": "./",
-      "description": "Official Buildkite skills for Claude Code, Cursor, and other AI coding agents — pipelines, migration, preflight, agent runtime, CLI, and API"
+      "description": "Official Buildkite skills for Claude Code, Cursor, and other AI coding agents — pipelines, migration, build failures, preflight, agent runtime, CLI, and API"
     }
   ]
 }
