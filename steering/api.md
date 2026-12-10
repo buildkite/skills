@@ -10,7 +10,7 @@ description: This skill should be used when the user asks to "call the Buildkite
 
 Do not treat REST as read-only and GraphQL as the write API. Default to REST for builds, pipelines, organization administration, hosted resources, diagnostics, and notification-service writes. Use GraphQL when typed nested reads avoid several requests or for GraphQL-only mutations.
 
-> To execute API calls interactively from the terminal, see the **buildkite-cli** skill for `bk api` commands. With the Buildkite MCP server, prefer purpose-built tools for supported reads and actions.
+> To call the REST or GraphQL API from the terminal without managing tokens, see the **buildkite-cli** skill for `bk api`, which adds fields, `--paginate`, and `--jq` from v3.73.0. With the Buildkite MCP server, prefer purpose-built tools for supported reads and actions.
 
 ## Quick Start
 

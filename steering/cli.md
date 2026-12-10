@@ -394,13 +394,28 @@ bk skill add buildkite-api   # install a Buildkite skill into the current agent
 
 ## Raw API Access
 
-Make direct REST or GraphQL calls with `bk api`:
+Make direct REST or GraphQL calls with `bk api`. It works like `gh api` from v3.73.0; check `bk --version` first, because earlier versions use `-f` for `--file` and have no fields, `--paginate`, or `--jq`.
 
 ```bash
+# Relative paths get /v2/organizations/{configured-org} (/suites paths go to Test Engine);
+# /v2/... paths and full URLs on the API host are used as given
 bk api '/pipelines/my-app/builds/429?exclude_jobs=true&exclude_pipeline=true'
-bk api -X POST /pipelines --data '{"name":"New","repository":"git@..."}'
-bk api --file query.graphql # GraphQL file with a named operation
+
+# Fields: -f sends a string, -F converts true/false/null/integers and reads @file.
+# Fields with no -X send a POST with a JSON body; add -X GET to send them as query parameters
+bk api /builds -X GET -f state=running --jq '.[].number'
+
+# Creates a build (POST)
+bk api /pipelines/my-app/builds -f commit=HEAD -f branch=main -f 'env[DEPLOY]=1'
+
+# Every page: REST follows the Link header (GET only)
+bk api /pipelines --paginate --jq '.[].slug'
+
+# GraphQL: query is the query, operationName selects one, other fields are variables
+bk api graphql -F query=@get_build.graphql -F slug={org}/my-app/429
 ```
+
+Check the exit code, not stdout: HTTP and GraphQL error bodies are also written to stdout, and the command exits 1. See `cli/references/command-reference.md` for output, error, and GraphQL pagination details.
 
 > For comprehensive REST and GraphQL documentation (endpoints, mutations, pagination, webhooks), see the **buildkite-api** skill.
 
@@ -440,13 +455,14 @@ When the Buildkite MCP server is available, prefer MCP tools for read operations
 | Running `bk build cancel` to stop one stuck job | Every unfinished job in the build is canceled | Run `bk job cancel <job-uuid>` for the confirmed job |
 | Running `bk build cancel` on a finished build | API errors — only scheduled/running/failing builds cancel | Check state with `bk build view --summary` first |
 | Assuming `bk artifacts upload` exists | No such command | Upload from a job with `buildkite-agent artifact upload` |
+| Passing `-f query.graphql` to `bk api` on v3.73.0+ | `-f` is now `--raw-field`, so the request fails | Use `bk api graphql -F query=@query.graphql` |
 | Confusing `bk` with `buildkite-agent` | `bk` runs locally against the API; `buildkite-agent` runs inside job steps | Use `bk` from a terminal, `buildkite-agent` inside pipeline commands |
 
 ## Additional Resources
 
 ### Reference Files
 - **`cli/references/environment-review.md`** — Read-only environment review: scope, evidence collection, four initial checks, and recommendation boundaries
-- **`cli/references/command-reference.md`** — Installation methods, full `bk build list`/`bk job list` filter tables, cluster/queue/maintainer commands, `bk agent`, `bk api`, package push, and config details
+- **`cli/references/command-reference.md`** — Installation methods, full `bk build list`/`bk job list` filter tables, cluster/queue/maintainer commands, `bk agent`, full `bk api` flag table, package push, and config details
 
 ## Further Reading
 
