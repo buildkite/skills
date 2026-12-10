@@ -217,21 +217,71 @@ bk api --method POST /pipelines --data '{
 # REST PUT
 bk api --method PUT /clusters/CLUSTER_UUID --data '{ "name": "My Updated Cluster" }'
 
-# Test Analytics endpoint
+# Request body from stdin
+cat pipeline.json | bk api /pipelines --data -
+
+# Query parameters from fields (fields alone default to POST)
+bk api /builds -X GET -f state=running -f branch=main --jq '.[] | {number, state}'
+
+# Creates a build. Nested fields: key[sub]=value sets an object, key[]=value appends to an array.
+# Quote bracket keys so the shell does not glob them; use -F only for real booleans and integers
+bk api /pipelines/example-pipeline/builds -f commit=HEAD -f branch=main \
+  -f 'env[DEPLOY]=1' -f 'meta_data[ticket]=123' -F clean_checkout=true
+
+# Every page; REST pages that are JSON arrays merge into one array
+bk api /pipelines --paginate
+
+# Rate-limit and other response headers
+bk api /v2/user --include
+
+# Test Engine endpoint (paths that start with /suites use it automatically)
 bk api --analytics /suites
 
-# GraphQL (from a file)
-bk api --file query.graphql
+# GraphQL from a file, with variables. {org} is replaced in the endpoint and in -F values,
+# but not in -f values, --data, --input, or @file contents
+bk api graphql -F query=@get_build.graphql -F slug={org}/example-pipeline/420
+
+# GraphQL pagination
+bk api graphql --paginate -F query='
+  query($endCursor: String) {
+    organization(slug: "{org}") {
+      pipelines(first: 100, after: $endCursor) {
+        pageInfo { hasNextPage endCursor }
+        edges { node { slug } }
+      }
+    }
+  }' --jq '.data.organization.pipelines.edges[].node.slug'
+
+# GraphQL pages kept as objects, wrapped in one JSON array (the file holds the literal org slug)
+bk api graphql --paginate --slurp -F query=@pipelines.graphql
 ```
+
+The response body goes to stdout unchanged. JSON is indented only on a terminal, so piped output is compact. `--include` adds the status line and headers, such as rate-limit headers.
+
+An HTTP error writes the error body to stdout and a summary to stderr, and exits 1. A GraphQL response with an `errors` array also exits 1, after the full response (including partial `data`) is written. Check the exit code; output on stdout does not mean success.
+
+GraphQL `--paginate` needs a `$endCursor` variable and `pageInfo { hasNextPage endCursor }`. The first `pageInfo` in the response is used, so select it before nested connections. REST endpoints that return the cursor in the body (`links.next`) instead of a `Link` header need manual paging.
+
+The endpoint is a path in the configured organization (`/pipelines`), a path from the API root (`/v2/user`), a full URL on the configured REST API host (such as a `url` from an earlier response), or `graphql`. Full URLs on other hosts are refused, because the token goes with every request.
+
+These flags apply from v3.73.0. Earlier versions have only `--method`, `--data`, `--headers`, `--analytics`, and `--file` (short `-f`).
 
 | Flag | Short | Default | Description |
 |------|-------|---------|-------------|
-| `--method` | `-X` | `GET` | HTTP method |
-| `--data` | `-d` | — | Request body for REST requests |
-| `--headers` | `-H` | — | Headers to include (repeatable) |
-| `--file` | `-f` | — | File containing a GraphQL query |
-| `--analytics` | — | `false` | Use the Test Analytics endpoint |
-| `--verbose` | — | `false` | Verbose output (rate-limit retry info) |
+| `--method` | `-X` | `GET`, or `POST` with a body or fields | HTTP method |
+| `--raw-field` | `-f` | — | `key=value` parameter sent as a string (repeatable) |
+| `--field` | `-F` | — | `key=value` parameter; converts `true`, `false`, `null`, integers; `@file` reads a file, `@-` reads stdin (repeatable) |
+| `--headers` (alias `--header`) | `-H` | — | Request header (repeatable) |
+| `--data` | `-d` | — | Request body sent unchanged; `-` reads stdin |
+| `--input` | — | — | File sent as the request body; `-` reads stdin; fields go in the query string |
+| `--paginate` | — | `false` | Request every page: REST follows the `Link` header (GET only), GraphQL follows `pageInfo.endCursor`. Array pages merge into one array unless `--include` is set |
+| `--slurp` | — | `false` | With `--paginate`, write one JSON array that holds each page; not with `--jq` or `--include` |
+| `--jq` | — | — | Filter the response with a jq expression; runs on each page; strings print without quotes |
+| `--include` | `-i` | `false` | Write the status line and response headers before the body |
+| `--silent` | — | `false` | Do not write the response body |
+| `--analytics` | — | `false` | Use the Test Engine endpoint |
+
+Rate-limited requests retry automatically. Use the global `--debug` flag to log each HTTP attempt and retry. `--file` remains as a hidden alias for `graphql -F query=@file`.
 
 > For comprehensive REST and GraphQL API documentation (endpoints, mutations, pagination, webhooks), see the **buildkite-api** skill.
 

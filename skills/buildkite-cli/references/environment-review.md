@@ -34,7 +34,7 @@ Use authorized MCP read tools when available, as described in the main skill. Us
 
 Read current pipeline settings, schedules, and lightweight build metadata first. Fetch complete job inventories only where needed for the checks. Current settings do not establish historical settings at build time. Retain source, PR context, and rebuild ancestry when comparing builds.
 
-The examples below use Bash, Python 3, and jq. Replace the example pipeline/build with the resolved target. `bk api` prefixes REST paths with `/v2/organizations/{configured-org}`. Confirm that organization matches the target; do not pass full API URLs or an organization prefix as its endpoint.
+The examples below use Bash, Python 3, and jq. Replace the example pipeline/build with the resolved target. `bk api` prefixes relative REST paths with `/v2/organizations/{configured-org}`. Confirm that organization matches the target. From v3.73.0, paths that start with `/v2/` and full URLs on the configured REST API host are used as given; earlier versions accept only relative paths.
 
 ```bash
 set -euo pipefail
@@ -67,7 +67,7 @@ printf '%s\n' "$builds" | jq --arg since "$since" --arg until "$until" '{
 }'
 ```
 
-For a different window or cap, adjust the request and projection together. For samples beyond one page, use a client that exposes REST `Link` headers. `bk api` prints the body only and does not paginate. `bk build list --pipeline my-app --summary --since 168h --limit 51 -o json` is an alternative for a relative window; record its actual bounds and trim to 50. Do not infer completeness from a full page.
+For a different window or cap, adjust the request and projection together. For samples beyond one page, use `bk api --paginate` (v3.73.0+), which follows REST `Link` headers and merges array pages; earlier versions print one page only. `bk build list --pipeline my-app --summary --since 168h --limit 51 -o json` is an alternative for a relative window; record its actual bounds and trim to 50. Do not infer completeness from a full page.
 
 For a selected build, fetch jobs with `include_retried_jobs=true`, without state filters that would hide other attempts:
 
@@ -82,7 +82,7 @@ bk api "/pipelines/$pipeline/builds/$build/jobs?include_retried_jobs=true&per_pa
   }], links}'
 ```
 
-This reads one page, not a complete inventory. Follow `.links.next` until null and combine `.items`. Before passing a next URL to `bk api`, verify its origin and organization match the target, then remove only that API organization's prefix. Preserve the remaining path and query, including cursor and filters. Use the API skill's authenticated client approach when response headers are needed. For GraphQL, follow connection cursors and check operation errors as well as HTTP errors.
+This reads one page, not a complete inventory. This endpoint returns its cursor in the body as `.links.next`, and `--paginate` follows only `Link` headers. Follow `.links.next` until null and combine `.items`. Before passing a next URL to `bk api`, verify its organization matches the target. On v3.73.0+, pass the full URL unchanged; on earlier versions, remove only that API organization's prefix and keep the remaining path and query, including cursor and filters. Use `bk api --include` when response headers are needed. For GraphQL, follow connection cursors and check operation errors as well as HTTP errors.
 
 Mark unavailable fields, denied requests, and incomplete inventories explicitly. Missing data is not zero or proof of no problem. Use executable calculations for durations, overlaps, and rates; retain numerators, denominators, and exclusion reasons rather than estimating from JSON or logs.
 
@@ -100,7 +100,7 @@ Reconstruct complete attempt chains from job IDs and retry links, including orig
 
 Report recovered versus completed eligible chains and the summed execution duration of retry attempts with both timestamps. Keep soft failures distinct from passing outcomes. Do not count each attempt as an independent original failure or include the original attempt in retry execution totals.
 
-If the rule matters to a recommendation, read `JobTypeCommand.retryRules.automatic` through a named GraphQL query with `bk api --file query.graphql`. Its exit-status/signal matching and limit describe which failures retry. Suggest reviewing automatic rules with repeatedly unsuccessful completed chains; a passing retry does not establish test flakiness, and repeated failure does not establish a common cause. Do not recommend retrying side-effecting work without confirming safety.
+If the rule matters to a recommendation, read `JobTypeCommand.retryRules.automatic` through a GraphQL query with `bk api graphql -F query=@query.graphql` (v3.73.0+; earlier versions use `bk api --file query.graphql` with a named operation). Its exit-status/signal matching and limit describe which failures retry. Suggest reviewing automatic rules with repeatedly unsuccessful completed chains; a passing retry does not establish test flakiness, and repeated failure does not establish a common cause. Do not recommend retrying side-effecting work without confirming safety.
 
 ### 3. Schedule Health and Overlap
 
