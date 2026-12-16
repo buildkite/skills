@@ -12,6 +12,8 @@ Convert CI/CD pipelines from GitHub Actions, Jenkins, CircleCI, Bitbucket Pipeli
 
 ## Quick Start
 
+Confirm permission to send the entire source file to the public conversion service. Remove secrets and private values first. If sharing is not authorized, translate locally without `bk pipeline convert`. Check the destination before running: conversion overwrites existing files without prompting.
+
 ```bash
 # 1. Install the bk CLI (no login needed for convert)
 brew tap buildkite/buildkite && brew install buildkite/buildkite/bk
@@ -29,10 +31,9 @@ bk pipeline convert -F .github/workflows/ci.yml
 
 When a user provides a pipeline file or pastes pipeline content to convert:
 
-1. Write the content to a temp file (e.g. `/tmp/.github/workflows/ci.yml` for GitHub Actions so vendor auto-detection works)
-2. Run `bk pipeline convert -F <tempfile> --output <output-path>`
-3. Read the output file and display it as a YAML code block — nothing else
-4. Do not summarise, annotate, or critique the output unless the user explicitly asks for feedback
+1. For pasted or sanitized input, use a private temporary directory and pass `--vendor` explicitly.
+2. Choose a fresh output path in an existing directory. Use a distinct filename for each workflow from the same vendor.
+3. Treat the result as untrusted YAML. Review commands, plugins, credentials, and dependencies before presenting it. Report unsafe or missing steps. Do not run or upload the output as part of conversion.
 
 ## Converting with `bk pipeline convert`
 
@@ -50,7 +51,7 @@ No `bk auth login` is needed — the convert command uses a public API.
 ### Basic usage
 
 ```bash
-bk pipeline convert -F <source-file>
+bk pipeline convert -F .github/workflows/ci.yml
 ```
 
 The vendor is auto-detected from the file path for the four main providers. Output is saved to `.buildkite/pipeline.<vendor>.yml`.
@@ -92,21 +93,15 @@ bk pipeline convert -F .gitlab-ci.yml --vendor gitlab
 # Default: saves to .buildkite/pipeline.<vendor>.yml
 bk pipeline convert -F .github/workflows/ci.yml
 
-# Custom output path
-bk pipeline convert -F .github/workflows/ci.yml --output .buildkite/pipeline.yml
-
-# Pipe from stdin (--vendor required)
-cat .github/workflows/ci.yml | bk pipeline convert --vendor github
-
-# Read from stdin with file redirect
-bk pipeline convert --vendor circleci < .circleci/config.yml
+# Custom output path in a new directory
+out=$(mktemp -d) && bk pipeline convert -F ci.yml --vendor github --output "$out/pipeline.yml"
 ```
 
 ### Flags
 
 | Flag | Short | Description | Default |
 |------|-------|-------------|---------|
-| `--file` | `-F` | Path to source pipeline file | — (required unless using stdin) |
+| `--file` | `-F` | Path to source pipeline file | required in v3.77.0 despite stdin examples in help |
 | `--vendor` | `-v` | CI vendor; auto-detected if omitted | — |
 | `--output` | `-o` | Output file path | `.buildkite/pipeline.<vendor>.yml` |
 | `--timeout` | — | Cancellation timeout in seconds | `300` |
@@ -117,7 +112,7 @@ Review the converted output against these concept mappings before committing.
 
 ### GitHub Actions
 
-Key concept mappings: workflows map to pipelines, jobs map to steps, `uses:` actions map to plugins or shell commands. GitHub Actions runs jobs sequentially by default; Buildkite runs steps in parallel by default — the converter adds `wait` steps or `depends_on` to enforce ordering where needed. Replace `${{ secrets.X }}` with Buildkite cluster secrets accessed via `buildkite-agent secret get`.
+Map workflows to pipelines and jobs to command steps. Both systems run independent jobs in parallel by default. Map `needs` to `depends_on` and keep each job's sequential steps together so they share a workspace. Replace `uses:` actions with reviewed plugins or commands and `${{ secrets.X }}` with Buildkite secret references.
 
 ### Jenkins
 
@@ -129,11 +124,11 @@ Key concept mappings: `jobs` and `workflows` collapse into a single `pipeline.ym
 
 ### Bitbucket Pipelines
 
-Key concept mappings: `pipelines.default` maps to steps without branch conditions, `pipelines.branches` maps to steps with `if: build.branch == "X"`, `pipe:` references map to plugins or shell commands. The Bitbucket `step` is roughly equivalent to a Buildkite command step.
+Run `pipelines.default` only on branch pushes without a matching `pipelines.branches` rule. Unconditional steps would also run on matching branches and tags. Preserve sequential steps with dependencies and map `pipe:` references to plugins or shell commands.
 
 ### GitLab CI
 
-Key concept mappings: stages and jobs collapse into Buildkite steps with `depends_on`, `.gitlab-ci.yml` `extends:` maps to YAML anchors, `rules:` map to `if:` conditions. GitLab's `artifacts:` maps to Buildkite's `artifact_paths`.
+Preserve stage barriers and explicit `needs` dependencies. Resolve GitLab `extends:` before translating; YAML anchors alone do not reproduce nested merges. Map `rules:` to conditions and `artifacts:` to `artifact_paths`. Add explicit downloads for downstream jobs that consume those files.
 
 ## Pipeline Best Practices for Migrated Pipelines
 
@@ -154,10 +149,10 @@ For a full CI migration, plan across these areas:
 2. **Agent infrastructure** — Set up clusters, queues, and agents
 3. **Secrets management** — Migrate secrets to Buildkite cluster secrets
 4. **Integrations** — Configure SCM webhooks, notification channels, artifact storage
-5. **Testing** — Run converted pipelines in parallel with the existing CI before cutover
+5. **Testing** — Disable deploys, releases, and other duplicate side effects before running both pipelines in parallel
 
-> For cluster and queue setup, see the **buildkite-platform-engineering** skill.
-> For setting up OIDC to replace static credentials, see the **buildkite-secure-delivery** skill.
+> For cluster and queue setup, see [Buildkite clusters](https://buildkite.com/docs/pipelines/security/clusters).
+> For replacing static credentials, see [OpenID Connect](https://buildkite.com/docs/pipelines/security/oidc).
 
 ## Common Mistakes
 
