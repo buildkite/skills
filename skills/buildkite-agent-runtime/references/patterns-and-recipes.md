@@ -6,7 +6,7 @@ Advanced usage patterns combining multiple `buildkite-agent` runtime subcommands
 
 ## Test failure annotation with artifact links
 
-Annotate the build page with a formatted test failure summary and link to the uploaded report.
+Only upload reports known to contain no secrets. Agent log redaction does not sanitize files or annotations.
 
 ```bash
 #!/bin/bash
@@ -17,21 +17,8 @@ if ! make test 2>&1 | tee test-output.txt; then
   # Upload the full test output as an artifact
   buildkite-agent artifact upload "test-output.txt"
 
-  # Count failures for the summary
-  FAIL_COUNT=$(grep -c "FAIL" test-output.txt || true)
-
-  # Create a rich annotation with failure details and artifact link
-  buildkite-agent annotate --style "error" --context "test-failures" <<EOF
-## :x: ${FAIL_COUNT} test(s) failed
-
-<details>
-<summary>Failure summary (click to expand)</summary>
-
-\`\`\`
-$(grep -A 3 "FAIL" test-output.txt | head -50)
-\`\`\`
-
-</details>
+  buildkite-agent annotate --style "error" --context "test-failures" <<'EOF'
+## :x: Test command or output capture failed
 
 Full output: <a href="artifact://test-output.txt">test-output.txt</a>
 EOF
@@ -49,14 +36,13 @@ buildkite-agent annotate ":white_check_mark: All tests passed" \
 steps:
   - label: ":test_tube: Tests"
     command: ".buildkite/scripts/test-with-annotations.sh"
-    artifact_paths: "test-output.txt"
 ```
 
 ---
 
 ## Progressive annotation with parallel jobs
 
-Each parallel job appends its results to a shared annotation. The final step summarizes.
+Each parallel job appends its result to a shared annotation. Keep the summary's `SHARD_COUNT` equal to `parallelism`: the summary is not itself a parallel job. Have the splitter print one relative spec path per line.
 
 ```yaml
 steps:
@@ -69,6 +55,8 @@ steps:
 
   - label: ":bar_chart: Summary"
     command: ".buildkite/scripts/test-summary.sh"
+    env:
+      SHARD_COUNT: "4"
 ```
 
 **test-parallel.sh:**
@@ -80,26 +68,31 @@ set -euo pipefail
 JOB_INDEX="${BUILDKITE_PARALLEL_JOB}"
 TOTAL="${BUILDKITE_PARALLEL_JOB_COUNT}"
 
-# Run this job's slice of the test suite
-bundle exec rspec $(./scripts/split-tests.sh "$JOB_INDEX" "$TOTAL") \
-  --format json --out "results-${JOB_INDEX}.json" \
-  --format progress || true
+# Clear a previous attempt's result before running the shard.
+key="test-result-${JOB_INDEX}"
+buildkite-agent meta-data set "$key" incomplete
+paths=$(./scripts/split-tests.sh "$JOB_INDEX" "$TOTAL")
+[[ -n "$paths" ]] || { echo "Empty shard" >&2; exit 1; }
+mapfile -t specs <<< "$paths"
+report="results-${BUILDKITE_JOB_ID}.json"
+status=0
+bundle exec rspec --format json --out "$report" --format progress -- "${specs[@]}" || status=$?
 
-# Upload results as artifact
-buildkite-agent artifact upload "results-${JOB_INDEX}.json"
-
-# Store pass/fail in meta-data
-if jq -e '.summary.failure_count == 0' "results-${JOB_INDEX}.json" > /dev/null; then
-  buildkite-agent meta-data set "test-result-${JOB_INDEX}" "passed"
-else
-  FAILURES=$(jq '.summary.failure_count' "results-${JOB_INDEX}.json")
-  buildkite-agent meta-data set "test-result-${JOB_INDEX}" "failed:${FAILURES}"
+result=failed
+if [[ -s "$report" ]]; then
+  buildkite-agent artifact upload "$report"
+  if (( status == 0 )) && jq -es 'length == 1 and .[0].summary.failure_count == 0' "$report" >/dev/null; then
+    result=passed
+  fi
 fi
+if [[ $result == failed && $status == 0 ]]; then status=1; fi
 
 # Append this job's result to the shared annotation
 buildkite-agent annotate --style "info" --context "test-progress" --append <<EOF
-- Job ${JOB_INDEX}/$((TOTAL - 1)): $(buildkite-agent meta-data get "test-result-${JOB_INDEX}")
+- Job ${JOB_INDEX}/$((TOTAL - 1)): ${result}
 EOF
+buildkite-agent meta-data set "$key" "$result"
+exit "$status"
 ```
 
 **test-summary.sh:**
@@ -108,19 +101,23 @@ EOF
 #!/bin/bash
 set -euo pipefail
 
-TOTAL="${BUILDKITE_PARALLEL_JOB_COUNT:-4}"
+TOTAL=${SHARD_COUNT:?}
+[[ $TOTAL =~ ^[1-9][0-9]*$ ]] || exit 1
 PASSED=0
 FAILED=0
 FAILURE_DETAILS=""
 
-for i in $(seq 0 $((TOTAL - 1))); do
-  RESULT=$(buildkite-agent meta-data get "test-result-${i}")
+for ((i=0; i<TOTAL; i++)); do
+  RESULT=$(buildkite-agent meta-data get "test-result-${i}" --default missing) || RESULT=unavailable
   if [[ "$RESULT" == "passed" ]]; then
-    ((PASSED++))
+    PASSED=$((PASSED + 1))
   else
-    ((FAILED++))
-    COUNT="${RESULT#failed:}"
-    FAILURE_DETAILS="${FAILURE_DETAILS}\n- Job ${i}: ${COUNT} failures"
+    FAILED=$((FAILED + 1))
+    case $RESULT in
+      failed|incomplete|missing|unavailable) ;;
+      *) RESULT=invalid ;;
+    esac
+    FAILURE_DETAILS+="- Job ${i}: ${RESULT}"$'\n'
   fi
 done
 
@@ -130,7 +127,7 @@ if [[ "$FAILED" -eq 0 ]]; then
 EOF
 else
   buildkite-agent annotate --style "error" --context "test-summary" <<EOF
-## :x: ${FAILED}/${TOTAL} test jobs had failures
+## :x: ${FAILED}/${TOTAL} test jobs failed or lacked a passing result
 ${FAILURE_DETAILS}
 EOF
   exit 1
@@ -160,23 +157,23 @@ steps:
 #!/bin/bash
 set -euo pipefail
 
-# Detect what changed
-CHANGED=$(git diff --name-only HEAD~1)
+# Compare the latest commit with its first parent (requires both commits).
+CHANGED=$(git diff --no-renames --name-only HEAD~1 HEAD)
 
 # Classify changes and store as meta-data
-if echo "$CHANGED" | grep -q "^src/"; then
+if grep -q '^src/' <<< "$CHANGED"; then
   buildkite-agent meta-data set "needs-build" "true"
 else
   buildkite-agent meta-data set "needs-build" "false"
 fi
 
-if echo "$CHANGED" | grep -q "^test/\|^spec/"; then
+if grep -qE '^(test|spec)/' <<< "$CHANGED"; then
   buildkite-agent meta-data set "needs-test" "true"
 else
   buildkite-agent meta-data set "needs-test" "false"
 fi
 
-if echo "$CHANGED" | grep -qE "^(Dockerfile|docker-compose)"; then
+if grep -qE '^(Dockerfile|docker-compose)' <<< "$CHANGED"; then
   buildkite-agent meta-data set "needs-docker" "true"
 else
   buildkite-agent meta-data set "needs-docker" "false"
@@ -196,7 +193,7 @@ NEEDS_DOCKER=$(buildkite-agent meta-data get "needs-docker")
 # Build pipeline YAML based on analysis results
 PIPELINE="steps:"
 
-if [[ "$NEEDS_BUILD" == "true" ]]; then
+if [[ $NEEDS_BUILD == true || $NEEDS_TEST == true || $NEEDS_DOCKER == true ]]; then
   PIPELINE="${PIPELINE}
   - label: ':hammer: Build'
     key: 'build'
@@ -226,7 +223,7 @@ if [[ "$PIPELINE" == "steps:" ]]; then
     command: 'echo No relevant changes detected'"
 fi
 
-echo "$PIPELINE" | buildkite-agent pipeline upload
+printf '%s\n' "$PIPELINE" | buildkite-agent pipeline upload --no-interpolation
 ```
 
 ---
@@ -238,6 +235,7 @@ Collect user input via a block step, read the values from meta-data, and trigger
 ```yaml
 steps:
   - block: ":rocket: Deploy"
+    if: build.branch == "main" && build.pull_request.id == null
     prompt: "Choose deploy target"
     fields:
       - key: "deploy-env"
@@ -249,6 +247,7 @@ steps:
         required: true
 
   - label: ":pipeline: Trigger deploy"
+    if: build.branch == "main" && build.pull_request.id == null
     command: ".buildkite/scripts/trigger-deploy.sh"
 ```
 
@@ -261,35 +260,39 @@ set -euo pipefail
 # Block step field values are stored as meta-data automatically
 ENV=$(buildkite-agent meta-data get "deploy-env")
 VERSION=$(buildkite-agent meta-data get "deploy-version")
+[[ $ENV == staging || $ENV == production ]] || exit 1
+[[ $VERSION =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
 
 buildkite-agent annotate "Deploying **${VERSION}** to **${ENV}**" \
   --style "info" --context "deploy-trigger"
 
-buildkite-agent pipeline upload <<YAML
-steps:
-  - trigger: "deploy-service"
-    label: ":rocket: Deploy ${VERSION} to ${ENV}"
-    build:
-      branch: "${BUILDKITE_BRANCH}"
-      message: "Deploy ${VERSION} to ${ENV}"
-      meta_data:
-        deploy-env: "${ENV}"
-        deploy-version: "${VERSION}"
-YAML
+# Encode values as data and prevent a second expansion of dollar signs.
+pipeline=$(jq -n --arg target "$ENV" --arg version "$VERSION" --arg branch "$BUILDKITE_BRANCH" '
+  "Deploy \($version) to \($target)" as $message |
+  {steps: [{trigger: "deploy-service", label: $message, build: {
+    branch: $branch, message: $message,
+    meta_data: {"deploy-env": $target, "deploy-version": $version}
+  }}]}')
+buildkite-agent pipeline upload --no-interpolation <<< "$pipeline"
 ```
 
 ---
 
 ## OIDC-authenticated Docker push with secret redaction
 
-Authenticate to a registry using OIDC, build and push an image, then annotate the build with the image tag.
+Use a registry configured to accept Buildkite OIDC tokens as Docker passwords for the `buildkite` user. Keep Docker credentials outside the build context.
 
 ```bash
 #!/bin/bash
 set -euo pipefail
 
-REGISTRY="packages.buildkite.com/my-org/my-registry"
+set +x
+REGISTRY="registry.example.com"
 IMAGE_TAG="${REGISTRY}/myapp:${BUILDKITE_BUILD_NUMBER}"
+config=$(mktemp -d)
+trap 'rm -rf -- "$config"' EXIT
+export DOCKER_CONFIG="$config"
+docker build -t "${IMAGE_TAG}" .
 
 # Request OIDC token and authenticate with the registry
 buildkite-agent oidc request-token \
@@ -297,8 +300,6 @@ buildkite-agent oidc request-token \
   --lifetime 300 \
   | docker login "${REGISTRY}" -u buildkite --password-stdin
 
-# Build and push
-docker build -t "${IMAGE_TAG}" .
 docker push "${IMAGE_TAG}"
 
 # Store the image tag for downstream jobs
@@ -314,78 +315,61 @@ EOF
 
 ## OIDC with AWS role assumption
 
-Request an OIDC token, exchange it for AWS credentials using STS, and redact the temporary credentials.
+Use the AWS CLI web identity provider in a job without other AWS credentials. Keep tokens out of process arguments and temporary AWS credentials out of shell variables.
 
 ```bash
 #!/bin/bash
 set -euo pipefail
 
-# Request OIDC token with AWS session tags
-OIDC_TOKEN=$(buildkite-agent oidc request-token \
-  --audience "sts.amazonaws.com" \
-  --lifetime 300 \
-  --aws-session-tag "organization_slug,pipeline_slug")
-
-# Exchange for AWS credentials
-AWS_CREDS=$(aws sts assume-role-with-web-identity \
-  --role-arn "arn:aws:iam::123456789012:role/buildkite-deploy" \
-  --role-session-name "buildkite-${BUILDKITE_BUILD_NUMBER}" \
-  --web-identity-token "$OIDC_TOKEN" \
-  --output json)
-
-# Extract and redact credentials
-export AWS_ACCESS_KEY_ID=$(echo "$AWS_CREDS" | jq -r '.Credentials.AccessKeyId')
-export AWS_SECRET_ACCESS_KEY=$(echo "$AWS_CREDS" | jq -r '.Credentials.SecretAccessKey')
-export AWS_SESSION_TOKEN=$(echo "$AWS_CREDS" | jq -r '.Credentials.SessionToken')
-
-echo "$AWS_SECRET_ACCESS_KEY" | buildkite-agent redactor add
-echo "$AWS_SESSION_TOKEN" | buildkite-agent redactor add
-
-# Now use AWS commands — credentials are redacted in logs
-aws s3 cp build/app.tar.gz s3://deploy-bucket/releases/
+set +x
+private=$(mktemp -d)
+trap 'rm -rf -- "$private"' EXIT
+export AWS_WEB_IDENTITY_TOKEN_FILE="$private/token"
+export AWS_ROLE_ARN="arn:aws:iam::123456789012:role/buildkite-deploy"
+export AWS_ROLE_SESSION_NAME="buildkite-${BUILDKITE_BUILD_NUMBER}"
+buildkite-agent oidc request-token --audience sts.amazonaws.com --lifetime 300 \
+  > "$AWS_WEB_IDENTITY_TOKEN_FILE"
+HOME="$private" aws s3 cp build/app.tar.gz s3://deploy-bucket/releases/
 ```
 
 ---
 
 ## Parallel job coordination with locks
 
-Multiple parallel jobs share a database, but only one should run migrations. Use `lock do/done` to ensure exactly-once execution.
+Use only for a machine-local database and agents sharing the same `agent-api` lock service. For a database shared across hosts, use a single migration step before the test jobs.
 
 ```bash
 #!/bin/bash
 set -euo pipefail
 
-# One-time database migration across parallel test jobs
-echo "+++ Database setup"
-if [[ $(buildkite-agent lock do "db-migrate") == "do" ]]; then
-  echo "Running database migrations..."
-  bundle exec rails db:migrate
-  buildkite-agent meta-data set "db-ready" "true"
-  buildkite-agent lock done "db-migrate"
-else
-  echo "Migrations already run by another job, waiting for completion..."
-  # Poll until the migrating job marks the DB as ready
-  while ! buildkite-agent meta-data exists "db-ready" 2>/dev/null; do
-    sleep 2
-  done
-fi
+key="db-migrate-${BUILDKITE_BUILD_ID}"
+state=$(buildkite-agent lock do "$key" --lock-wait-timeout 5m)
+case $state in
+  do)
+    bundle exec rails db:migrate
+    buildkite-agent lock done "$key" ;;
+  done) ;;
+  *) exit 1 ;;
+esac
 
 echo "+++ Running tests"
-bundle exec rspec $(./scripts/split-tests.sh "$BUILDKITE_PARALLEL_JOB" "$BUILDKITE_PARALLEL_JOB_COUNT")
+.buildkite/scripts/test-parallel.sh
 ```
 
 ---
 
 ## Exclusive deploy with acquire/release locks
 
-Only one deploy runs at a time across parallel jobs, with guaranteed lock release via trap.
+Only serialize deploys this way when all deploy jobs share one machine and the same `agent-api` lock service. An EXIT trap cannot run after SIGKILL.
+
+> For cross-machine concurrency groups, see the **buildkite-pipelines** skill.
 
 ```bash
 #!/bin/bash
 set -euo pipefail
 
 echo "+++ Acquiring deploy lock"
-TOKEN=$(buildkite-agent lock acquire "deploy-production")
+TOKEN=$(buildkite-agent lock acquire "deploy-production" --lock-wait-timeout 10m)
 trap 'buildkite-agent lock release "deploy-production" "${TOKEN}"' EXIT
 
 echo "+++ Deploying"
@@ -402,7 +386,7 @@ buildkite-agent annotate "Deployed at $(date -u +%Y-%m-%dT%H:%M:%SZ)" \
 
 ## Environment debugging in hooks
 
-Debug what lifecycle hooks are doing to the environment by dumping state at each stage.
+Check for expected names in the current shell. Never save environment snapshots, even in debug mode.
 
 **environment hook** (`.buildkite/hooks/environment`):
 
@@ -413,10 +397,6 @@ Debug what lifecycle hooks are doing to the environment by dumping state at each
 export APP_ENV="test"
 export DATABASE_URL="postgres://localhost:5432/test"
 
-# Dump environment state after this hook
-if [[ "${BUILDKITE_AGENT_DEBUG:-}" == "true" ]]; then
-  buildkite-agent env dump > /tmp/env-after-environment.json
-fi
 ```
 
 **pre-command hook** (`.buildkite/hooks/pre-command`):
@@ -424,17 +404,11 @@ fi
 ```bash
 #!/bin/bash
 
-# Inject secrets
-export SECRET_KEY=$(buildkite-agent secret get "SECRET_KEY")
-
 if [[ "${BUILDKITE_AGENT_DEBUG:-}" == "true" ]]; then
-  buildkite-agent env dump > /tmp/env-after-pre-command.json
-
-  # Compare with environment hook (keys only — don't log values)
-  echo "New vars added by pre-command hook:"
-  diff <(jq -r 'keys[]' /tmp/env-after-environment.json) \
-       <(jq -r 'keys[]' /tmp/env-after-pre-command.json) \
-    | grep "^>" || echo "(none)"
+  set +x
+  for key in APP_ENV DATABASE_URL; do
+    if [[ -v $key ]]; then echo "$key set"; else echo "$key missing"; fi
+  done
 fi
 ```
 
@@ -452,7 +426,11 @@ buildkite-agent annotate --style "info" --context "dashboard" <<'EOF'
 |-------|--------|----------|
 EOF
 
-# Helper function (include in each step that updates the dashboard)
+```
+
+Save only the function in `.buildkite/scripts/dashboard-helpers.sh`. Make each contributor depend on the initialization step so it cannot overwrite earlier updates.
+
+```bash
 update_dashboard() {
   local stage="$1" status="$2" duration="$3"
   buildkite-agent annotate --style "info" --context "dashboard" --append <<EOF
@@ -485,32 +463,29 @@ Fetch secrets from HashiCorp Vault and redact them from build logs.
 #!/bin/bash
 set -euo pipefail
 
+set +x
 # Authenticate to Vault using Buildkite OIDC
 VAULT_TOKEN=$(buildkite-agent oidc request-token --audience "https://vault.internal" \
   | vault write -field=token auth/jwt/login role=buildkite jwt=-)
 
-echo "$VAULT_TOKEN" | buildkite-agent redactor add
+printf '%s' "${VAULT_TOKEN:?}" | buildkite-agent redactor add
 
 # Fetch application secrets
 DB_PASSWORD=$(VAULT_TOKEN="$VAULT_TOKEN" vault kv get -field=password secret/myapp/db)
 API_KEY=$(VAULT_TOKEN="$VAULT_TOKEN" vault kv get -field=key secret/myapp/api)
 
 # Redact both values
-echo "$DB_PASSWORD" | buildkite-agent redactor add
-echo "$API_KEY" | buildkite-agent redactor add
-
-# Export for use (values are now redacted in any log output)
-export DB_PASSWORD API_KEY
-
-# Use them safely
-./scripts/deploy.sh
+printf '%s' "${DB_PASSWORD:?}" | buildkite-agent redactor add
+printf '%s' "${API_KEY:?}" | buildkite-agent redactor add
+unset VAULT_TOKEN
+DB_PASSWORD="$DB_PASSWORD" API_KEY="$API_KEY" ./scripts/deploy.sh
 ```
 
 ---
 
 ## Artifact chain across builds
 
-Upload artifacts in a build step, then download them in a triggered child pipeline.
+Only deploy artifacts from trusted parent pipelines. Check the triggering pipeline and build against trusted Buildkite context before extracting files, not user-supplied meta-data.
 
 **Parent pipeline step:**
 
@@ -520,20 +495,15 @@ set -euo pipefail
 
 # Build the artifact
 make build
+[[ -s dist/app.tar.gz ]] || exit 1
 buildkite-agent artifact upload "dist/app.tar.gz"
 
-# Store the build ID so the child pipeline can reference it
-buildkite-agent meta-data set "artifact-build-id" "${BUILDKITE_BUILD_ID}"
-
-# Trigger child pipeline, passing the build ID
-buildkite-agent pipeline upload <<YAML
+# Trigger the child after the upload succeeds
+buildkite-agent pipeline upload --no-interpolation <<'YAML'
 steps:
   - trigger: "deploy-pipeline"
     label: ":rocket: Deploy"
-    build:
-      message: "Deploy from build ${BUILDKITE_BUILD_NUMBER}"
-      meta_data:
-        parent-build-id: "${BUILDKITE_BUILD_ID}"
+    if: build.branch == "main" && build.pull_request.id == null
 YAML
 ```
 
@@ -543,8 +513,8 @@ YAML
 #!/bin/bash
 set -euo pipefail
 
-# Get parent build ID from meta-data (passed via trigger step)
-PARENT_BUILD=$(buildkite-agent meta-data get "parent-build-id")
+[[ ${BUILDKITE_TRIGGERED_FROM_BUILD_PIPELINE_SLUG:-} == release-build ]] || exit 1
+PARENT_BUILD=${BUILDKITE_TRIGGERED_FROM_BUILD_ID:?}
 
 # Download artifact from parent build
 buildkite-agent artifact download "dist/app.tar.gz" . --build "${PARENT_BUILD}"
