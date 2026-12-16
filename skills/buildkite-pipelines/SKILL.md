@@ -161,6 +161,7 @@ Surface build results directly on the build page using `buildkite-agent annotate
 steps:
   - label: ":test_tube: Tests"
     command: |
+      set -o pipefail
       if ! make test 2>&1 | tee test-output.txt; then
         buildkite-agent annotate --style "error" --context "test-failures" < test-output.txt
         exit 1
