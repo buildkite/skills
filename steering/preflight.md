@@ -12,19 +12,16 @@ Preflight runs CI builds against changes in the local working tree. It's intende
 
 ## When to Run Preflight
 
-- After completing the requested implementation and local tests pass, use preflight to run the whole test suite on CI
-- Before a long unsupervised session ends if you've made multiple changes
-- After fixing a failure from a previous preflight run
-- Not for trivial changes like typos, comment-only edits, or single-line config tweaks unless the user asks
-- When the user asks to verify changes work in CI
+Run preflight only when authorized to push a working-tree snapshot and start CI. Local testing alone does not authorize a push. Offer preflight after local tests pass or after fixing a CI failure.
 
 ## Before Running
 
-- Prefer an explicit pipeline in `{org}/{pipeline}` form
+- Verify the `origin` push destination and specify the pipeline in `{org}/{pipeline}` form. Preflight bypasses pipeline branch filters and the push can trigger other pipelines. Check for deploys and other side effects.
+- Review every commit reachable from `HEAD` that the destination does not already have. Inspect intermediate diffs, including deleted files. The snapshot has `HEAD` as its parent, so the push includes unpublished history even with a clean working tree.
+- Review `git status --short --untracked-files=all` and inspect the proposed contents, including untracked files. Stop if secrets or unrelated private changes would be pushed. Deleting the branch does not retract the upload.
 - Ensure `bk auth` is pointed at the right Buildkite organization when the pipeline slug relies on local config
 - Requires a git repository with at least one commit and push access to `origin`
 - Requires `read_builds`, `write_builds`, and `read_pipelines` scopes; and `read_suites` for Test Engine results.
-- Run preflight in a subagent
 
 ## Running Preflight
 
@@ -59,7 +56,7 @@ Preflight executes the following workflow:
 3. **Push** - Pushes that commit to `refs/heads/bk/preflight/<uuid>` on `origin`.
 4. **Create Build** - Calls the Buildkite Create Build API and sets `PREFLIGHT=true`, `PREFLIGHT_SOURCE_COMMIT`, and `PREFLIGHT_SOURCE_BRANCH` when available.
 5. **Monitor** - Watches the build and emits operation events, build status updates, job failures, retry-passed jobs, and a final summary.
-6. **Cleanup** - Deletes the remote preflight branch when the run finishes unless `--no-cleanup` is set. With the default `--exit-on=build-failing`, early exit also cancels the remote build unless `--no-cleanup` is set.
+6. **Cleanup** - A watched run attempts to delete the remote branch. On fast failure or interruption it also attempts to cancel the build. `--no-cleanup` skips both actions. `--no-watch` leaves the branch and build in place.
 
 The working tree is never disrupted, so you can keep editing while the build runs.
 
@@ -69,23 +66,17 @@ The working tree is never disrupted, so you can keep editing while the build run
 - `--exit-on=build-terminal` waits for a terminal build state (passed, failed, canceled).
 - `--await-test-results` waits after build completion for Test Engine rollups when test runs exist.
 - Final job summaries cover hard-failed script jobs and exclude non-script, broken, and soft-failed jobs
-- Failed job output includes the job id. Use `bk job log -b <build-number> -p <org>/<pipeline> <job-id>` to inspect logs.
+- Use the failed job UUID with `bk job log "$JOB_UUID"`. The deprecated `-b` and `-p` flags are ignored.
 - When analytics are available, the final summary shows per-suite passed/failed/skipped counts and up to 10 failed tests.
 - Test failures include the test name and location; reproduce the failure locally and fix it.
 - If a failure is flaky/unrelated to your changes, note it to the user rather than trying to fix it.
 
-Extracting results from the JSON build_summary event:
+Extract both results from one watched run. Use Bash `pipefail` so a successful `jq` does not mask a failed preflight. `--no-watch` and interrupted runs emit no summary.
 
-```
-Just the failed jobs from the summary:
-
+```bash
+set -o pipefail
 bk preflight --pipeline my-org/my-pipeline --watch --json \
-  | jq -nrc --unbuffered 'inputs | select(.type == "build_summary") | .failed_jobs'
-
-Just the failed tests from the summary:
-
-bk preflight --pipeline my-org/my-pipeline --watch --json \
-  | jq -nrc --unbuffered 'inputs | select(.type == "build_summary") | .tests.failures'
+  | jq -c 'select(.type == "build_summary") | {build_state, incomplete, build_canceled, failed_jobs: [.failed_jobs[]? | {id, name}], failed_tests: .tests.failures}'
 ```
 
 ## Output Modes
@@ -100,7 +91,7 @@ bk preflight --pipeline my-org/my-pipeline --watch --json \
 
 ```bash
 # Run preflight and watch until completion
-bk preflight --pipeline my-org/my-pipeline --watch
+bk preflight --pipeline my-org/my-pipeline --watch --exit-on=build-terminal
 
 # Run without watching (starts the build and exits)
 bk preflight --pipeline my-org/my-pipeline --no-watch
@@ -139,12 +130,12 @@ bk preflight --pipeline my-pipeline --watch
 
 | Flag | Short | Default | Description |
 |------|-------|---------|-------------|
-| `--pipeline` | `-p` | - | Pipeline to build (`{slug}` or `{org}/{slug}`) (required) |
-| `--[no-]watch` | | - | Watch the build until completion |
+| `--pipeline` | `-p` | auto-detected | Pipeline to build (`{slug}` or `{org}/{slug}`) |
+| `--[no-]watch` | | `true` | Watch until the exit condition is met |
 | `--exit-on` | | `build-failing` | Exit on `build-failing` or `build-terminal` |
 | `--interval` | | `2` | Polling interval in seconds when watching |
 | `--no-cleanup` | | `false` | Skip deleting the remote preflight branch after the build finishes |
-| `--await-test-results` | | | Wait for Test Engine summaries after build completion |
+| `--await-test-results` | | off | Wait for Test Engine summaries after build completion (30s when specified without a duration) |
 | `--text` | | `false` | Use plain text output instead of the interactive UI |
 | `--json` | | `false` | Emit one JSON object per event (JSONL) |
 | `--yes` | `-y` | `false` | Skip all confirmation prompts |
@@ -159,10 +150,10 @@ Check the exit code to determine the build result:
 
 | Exit Code | Meaning | Action |
 |-----------|---------|--------|
-| `0` | All command jobs passed | Proceed with commit/push |
+| `0` | Watched build passed, or `--no-watch` started the build | For `--no-watch`, check the build before reporting success |
 | `1` | Generic error | Check error message for details |
-| `9` | Build completed with failures | Examine failed jobs and fix |
-| `10` | Build incomplete but failures observed | Build still running; failures already detected |
+| `9` | Build finished without passing, including cancellation | Check the final state and failed jobs |
+| `10` | Build was failing at early exit | Check `build_canceled` and refresh the state before assuming it is still running |
 | `11` | Build incomplete (scheduled/running/blocked) | Build hasn't finished yet |
 | `12` | Unknown build state | Investigate the build on Buildkite |
 | `130` | User aborted (Ctrl+C) | Re-run when ready |
@@ -187,7 +178,7 @@ Workflow:
 
 1. Wait for preflight to exit on build failing (the default --exit-on condition).
 2. Inspect the failed build's jobs logs and test failures and start fixing the issue immediately.
-3. Keep the build number or preflight UUID from the run output.
+3. Keep both the build number and preflight UUID from the run output.
 4. Check the build state without downloading jobs, artifacts, annotations, or expanded pipeline details. Query failed jobs separately through the REST List Jobs endpoint:
 
 ```bash
@@ -198,7 +189,7 @@ bk job list --pipeline my-org/my-pipeline --build 429 --state failed --no-limit 
 5. After the build reaches a terminal state and you no longer need the remote preflight branch, clean it up explicitly:
 
 ```bash
-bk preflight cleanup --pipeline my-org/my-pipeline --preflight-uuid <uuid> --yes --text
+bk preflight cleanup --pipeline my-org/my-pipeline --preflight-uuid "${PREFLIGHT_UUID:?Set PREFLIGHT_UUID}" --dry-run --text
 ```
 
-`bk preflight cleanup` only deletes completed preflight branches, so run it after the build has finished.
+Check the preview and confirm no build still needs the branch, including blocked builds in other pipelines. Repeat without `--dry-run` to delete only that branch. Cleanup can also remove branches with no visible build.
