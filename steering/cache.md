@@ -10,7 +10,7 @@ description: This skill should be used when the user asks to "set up Buildkite C
 
 Buildkite Cache is file-based caching built into the agent: `buildkite-agent cache save` and `buildkite-agent cache restore` archive and restore directories between builds, keyed by a structured cache key defined in `.buildkite/cache.yml`. This skill covers the configuration format, cache key and fallback semantics, the CLI commands, and storage setup.
 
-> **Preview feature.** Buildkite Cache is in preview and subject to change. On Buildkite hosted agents it works with zero storage configuration. For self-hosted agents the feature is opt-in — contact Buildkite support to enable it for the organization, and provide a cache store (see Storage below).
+> Use clustered agents running Buildkite agent v4.0.3 or later. Hosted agents receive a cache store automatically. Configure a shared store for self-hosted agents (see Storage below).
 
 > For the `cache` Buildkite plugin, the pipeline-level `cache:` key, and hosted agent cache volumes, see the **buildkite-pipelines** skill. Those are separate caching mechanisms; Buildkite Cache does not read the pipeline `cache:` attribute.
 
@@ -27,7 +27,7 @@ caches:
       - { agent: arch, fallback_limit: true }
       - { checksum: package-lock.json }
     target_paths:
-      - ~/.npm
+      - .npm-cache/_cacache
 ```
 
 Call the commands inside a job step — nothing runs automatically:
@@ -36,13 +36,14 @@ Call the commands inside a job step — nothing runs automatically:
 steps:
   - label: ":nodejs: Test"
     command: |
-      buildkite-agent cache restore
-      npm ci
-      buildkite-agent cache save
+      set -e
+      buildkite-agent cache restore --name node
+      npm ci --cache .npm-cache
+      buildkite-agent cache save --name node
       npm test
 ```
 
-The cache holds npm's download cache (`~/.npm`), not `node_modules` — `npm ci` deletes `node_modules` before installing, so caching it directly is wasted work. The `~/.npm` path is POSIX-only: on Windows agents npm caches to `%LocalAppData%\npm-cache`, so `~/.npm` never exists and save fails — set `npm_config_cache` to a fixed path and cache that path instead. On the first build, restore reports a miss, `npm ci` downloads everything, and save uploads the populated `~/.npm`. On later builds with an unchanged lockfile, restore is an exact hit and `npm ci` installs from the local cache without re-downloading. When the lockfile changes, the `fallback_limit` on `arch` lets restore fall back to the newest `node` + os + arch cache, so only new or changed packages are downloaded — then save uploads a fresh entry under the new checksum. The same principle applies to any tool that rebuilds its target from scratch: cache the tool's download or package cache, and cache an install directory like `node_modules` only when the install step preserves it.
+Use a job-private checkout. Point npm at `.npm-cache` and save only its download cache (`_cacache`), not debug logs or a shared `~/.npm`. Ignore `.npm-cache/` in version control. `npm ci` deletes `node_modules` before installing, so caching it directly is wasted work. A cold install populates the download cache. When the lockfile changes, `fallback_limit` on `arch` lets restore reuse downloads for the same OS and architecture, then save under the new checksum. Always run the installer, even on a hit.
 
 Run `cache save` immediately after the step that produces the cached paths. Save checks for an existing entry first and skips the upload when the key already exists, so calling it on every build is cheap.
 
@@ -70,7 +71,7 @@ Each entry under `caches:` defines one named cache:
 | `{ agent: branch }` | `BUILDKITE_BRANCH` |
 | `{ agent: pipeline }` | `BUILDKITE_PIPELINE_SLUG` |
 | `{ agent: step }` | `BUILDKITE_STEP_KEY` (falls back to `BUILDKITE_STEP_ID`) |
-| `{ env: SOME_VAR }` | Value of the environment variable; missing resolves to empty string |
+| `{ env: SOME_VAR }` | Export a non-empty value before both commands. Never put secrets in keys |
 | `{ checksum: package-lock.json }` | SHA-256 over the matched file contents |
 | `{ checksum: [go.sum, "**/go.mod"] }` | One combined SHA-256 over all files matched by the paths and globs |
 
@@ -80,14 +81,14 @@ Include `{ agent: os }` and `{ agent: arch }` in any cache holding compiled or p
 
 ### Target paths
 
-`target_paths` may be relative to the working directory, absolute, or `~`-prefixed (home directory). Archives store paths relative to portable anchors, so a cache saved under one checkout directory or home directory restores correctly under another. At save time every target path must exist. At restore time each target path is deleted and replaced by the cached content — never point `target_paths` at a directory containing uncached work.
+`target_paths` may be relative to the working directory, absolute, or `~`-prefixed (home directory). Absolute paths restore to the same absolute location. At save time every target path must exist. Restore replaces each target rather than merging. Use disjoint, job-private directories: restoring into a shared path can delete another job's files. A miss leaves existing files untouched.
 
 ## Cache Keys and Fallback Matching
 
 A cache entry is addressed by its `target_paths` set plus the resolved `cache_key` values, scoped to the registry. Registry policies can add further scopes (branch, build, or pipeline) to an entry's address and control which scope candidates restore considers — so identical paths and key values can intentionally miss across branches or pipelines under a scoped policy. Restore looks up entries in two stages:
 
 1. **Exact match** — every key part matches. Reported as a cache hit.
-2. **Fallback match** — only when a part sets `fallback_limit: true`. Every part up to and including the marked part stays mandatory; every part after it becomes optional. The newest entry matching the mandatory prefix is restored. Reported as fallback used.
+2. **Fallback match** — only when a part sets `fallback_limit: true`. Drop trailing parts one at a time, stopping before the marked part. Restore the newest entry for the first matching prefix.
 
 With no `fallback_limit`, every part is mandatory and only exact matches restore. Restore reports one of three outcomes per cache: hit, fallback used, or miss. A miss is not an error and does not fail the build.
 
@@ -107,7 +108,7 @@ To invalidate caches after a toolchain change that the checksum does not capture
 
 ## CLI Commands
 
-Both commands process every cache defined in the config file by default, in parallel, and print a collapsed `--- :package:` group in the job log.
+Both commands process every cache defined in the config file by default, in parallel. Select only the caches whose inputs and targets belong to the job.
 
 ```bash
 # Restore all caches defined in .buildkite/cache.yml
@@ -117,7 +118,7 @@ buildkite-agent cache restore
 buildkite-agent cache save --name node --name gems
 ```
 
-Shared flags:
+Common flags:
 
 | Flag | Default | Environment variable | Description |
 |------|---------|---------------------|-------------|
@@ -125,13 +126,15 @@ Shared flags:
 | `--registry` | `~` | `BUILDKITE_AGENT_CACHE_REGISTRY` | Cache registry slug; `~` selects the cluster's default registry |
 | `--cache-store-url` | — | `BUILDKITE_AGENT_CACHE_STORE_URL` | Blob store URL, e.g. `s3://my-cache-bucket` |
 | `--cache-config-file` | `.buildkite/cache.yml` or `.buildkite/cache.yaml` | `BUILDKITE_CACHE_CONFIG_FILE` | Path to the cache configuration file |
-| `--concurrency` | `2` | `BUILDKITE_CACHE_CONCURRENCY` | Number of caches processed in parallel; currently applies only to save — restore ignores it and uses one worker per CPU |
+| `--concurrency` | `2` | `BUILDKITE_CACHE_CONCURRENCY` | Number of caches processed in parallel |
+| `--cache-fail-on-error` | `false` | `BUILDKITE_AGENT_CACHE_FAIL_ON_ERROR` | Fail on per-cache errors, not ordinary misses |
+| `--force` | `false` | — | Save only: replace the entire entry without bypassing registry policy |
 
 Behavioral guarantees to rely on:
 
-- **Save skips existing entries (best-effort).** If an entry already exists for the exact resolved key, save reports "Cache already exists" and skips the upload. New content requires a new key (normally via a checksum part). The existence check is not atomic with the write: concurrent saves under the same key can both observe a miss and both upload, and the later commit wins — do not rely on first-writer-wins across parallel builds.
-- **Misses and corrupt entries never fail the build.** A missing entry, a missing archive, a digest mismatch, or an unreadable archive degrades to a cache miss, and stale metadata is invalidated automatically. Other failures — invalid configuration, registry/API errors, store permission or network problems — are real errors and do fail the command. Write steps so they work from an empty cache.
-- **A failed save does fail the command** (missing target path, misconfiguration, no store access). Keep save inside the step that produced the paths so misconfiguration surfaces early.
+- **Save skips existing entries by default.** Prefer a new key for new content. Reserve `--force` for intentional replacement. Concurrent saves can race; the last commit wins.
+- **Misses succeed.** A missing entry, missing archive, digest mismatch, or failed archive verification counts as a miss. Write steps so they work from an empty cache.
+- **Per-cache errors are best-effort by default.** A missing save target or store access failure can log a warning and exit successfully. Use `--cache-fail-on-error` to surface these in CI. Configuration loading failures and restore failures during cleanup or extraction remain fatal: targets may be partially restored.
 
 Because nothing invokes these commands automatically, the standard placements are inline in the command step (as in Quick Start) or in repository `pre-command` / `pre-exit` hooks for pipelines with many steps sharing the same caches. A `pre-exit` hook also runs after failed steps, and because save skips existing entries, saving a partially built path can poison the key until it expires — guard hook saves with the command's exit status:
 
@@ -149,17 +152,17 @@ Cache entry metadata lives in a **cache registry** in Buildkite; the archived by
 
 **Hosted agents:** zero configuration. The registry and cache store are provided; `buildkite-agent cache save`/`restore` work out of the box.
 
-**Self-hosted agents:** after Buildkite support enables the feature, provide a store with `BUILDKITE_AGENT_CACHE_STORE_URL` (typically as an agent environment variable or in an `environment` hook):
+**Self-hosted agents:** set the same `BUILDKITE_AGENT_CACHE_STORE_URL` on every agent using the registry, in trusted agent configuration:
 
 ```bash
 #!/bin/bash
-# .buildkite/hooks/environment (or agent-level environment configuration)
+# Agent-level environment hook
 export BUILDKITE_AGENT_CACHE_STORE_URL="s3://my-cache-bucket/buildkite?region=us-east-1"
 ```
 
 Uploads and downloads go directly between the agent and the bucket using ambient credentials (the AWS default credential chain — instance profile, IRSA, or environment variables). Buildkite never receives the cached bytes and issues no storage credentials. Grant agents `s3:GetObject` and `s3:PutObject` on the bucket (these also authorize the self-copy the agent performs to refresh object timestamps). `file:///some/path` URLs work for local testing. Blob lifecycle in the bucket is the operator's responsibility — add an S3 lifecycle rule keyed on last-modified time. The agent refreshes last-modified on restore to keep hot blobs alive, but the refresh is best-effort: failures are ignored and objects over S3's 5 GB CopyObject limit cannot be refreshed, so a lifecycle rule can still expire a regularly restored large cache. Size lifecycle windows generously.
 
-Registries carry **save and restore policies** controlling which jobs may write or read entries — for example, restricting saves to default-branch builds while allowing restores from any branch. Policies can also scope entries by branch, build, or pipeline, adding those dimensions to the entry address, so a scoped registry can intentionally miss on identical paths and keys saved from a different branch or pipeline. Policies are configured on the registry in Buildkite, not in `.buildkite/cache.yml`. Entries expire automatically after a few days without an exact-match restore; exact-match restores refresh the expiry.
+The default unrestricted registry policy shares matching entries across the cluster. Configure **save and restore policies** on the registry, not in `.buildkite/cache.yml`. Never let untrusted jobs write entries trusted jobs restore. Branch names alone are not a trust boundary: forks can use the same names. Isolate store credentials too, since direct bucket access bypasses registry rules. Never cache secrets. Entries expire three days after creation or the last exact restore; fallback restores refresh neither registry expiry nor S3 retention.
 
 ## Common Mistakes
 
@@ -167,7 +170,7 @@ Registries carry **save and restore policies** controlling which jobs may write 
 |---------|-------------|-----|
 | Cache name with hyphens (`node-modules`) | Validation error — names allow only letters, numbers, and underscores | Use `node_modules` or `node` |
 | Both `.buildkite/cache.yml` and `.buildkite/cache.yaml` exist | Error: "found multiple cache configuration files" | Keep exactly one |
-| Running `cache save` before the target path exists | Save fails — every `target_paths` entry must exist at save time | Run save after the install/build step that creates the path |
+| Running `cache save` before the target path exists | No entry is saved, even if the command exits successfully | Run save after the install/build step that creates the path |
 | Expecting `cache save` to update an existing entry | Save skips silently ("Cache already exists"); stale content persists | Make content changes flow into the key via a `checksum` part, or bump a literal version part |
 | Expecting the pipeline-level `cache:` key or cache plugin to drive these commands | Nothing happens — they are separate systems; the commands read only `.buildkite/cache.yml` | Define caches in `.buildkite/cache.yml` and invoke `buildkite-agent cache restore`/`save` explicitly |
 | No `fallback_limit` on any key part | Any lockfile change is a total miss and a full cold install | Set `fallback_limit: true` on the last stable part (usually `arch`) so the checksum becomes optional for fallback |
@@ -184,7 +187,8 @@ Registries carry **save and restore policies** controlling which jobs may write 
 
 ## Further Reading
 
+- [Buildkite Cache](https://buildkite.com/docs/pipelines/configure/cache) — prerequisites, storage, and registry policies
+- [Agent cache commands](https://buildkite.com/docs/agent/cli/reference/cache) — current flags and exit behavior
 - [Caching best practices](https://buildkite.com/docs/pipelines/best-practices/caching) — overview of all Buildkite caching mechanisms
-- [The Buildkite agent](https://buildkite.com/docs/agent) — agent installation and configuration
 - [Buildkite hosted agents](https://buildkite.com/docs/agent/buildkite-hosted) — hosted agent setup
 - [Cache volumes](https://buildkite.com/docs/agent/buildkite-hosted/cache-volumes) — the separate hosted-agent volume caching mechanism

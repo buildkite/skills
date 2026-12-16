@@ -24,7 +24,7 @@ cache_key:
   - v1
 ```
 
-Any plain YAML scalar. Use a leading literal as a manual generation/version number: bumping it abandons all previous entries.
+Use a non-empty string. Bump a leading literal to abandon all previous entries.
 
 ### `agent`
 
@@ -44,7 +44,7 @@ Any plain YAML scalar. Use a leading literal as a manual generation/version numb
 - { env: NODE_VERSION }
 ```
 
-Resolves to the variable's value; an unset variable resolves to the empty string (not an error). Prefer `env` parts over baking versions into literals when the version is already exported in the job environment.
+Export a non-empty value before restore and save. Use `env` for non-secret versions already available in the job environment. Do not rely on an empty key part being accepted by the registry.
 
 ### `checksum`
 
@@ -57,20 +57,23 @@ Resolves to the variable's value; an unset variable resolves to the empty string
 - Paths resolve relative to the working directory. `~` is **not** expanded in checksum paths.
 - Glob traversal does not follow symlinked directories.
 - A single literal (non-glob) path is hashed by contents alone — renaming that file while keeping its contents identical produces the same digest.
-- With an array or any glob pattern, all matched regular files are deduplicated and sorted, then folded into one SHA-256 digest that covers each file's path and contents — renaming a matched file changes the digest even if contents are identical.
+- With multiple patterns or any glob, all matched regular files are deduplicated and sorted, then folded into one SHA-256 digest that covers each file's path and contents. An array containing only one literal uses the single-file rule.
 - A literal (non-glob) path must exist and be a regular file, or the command errors.
 - If all patterns together match zero files, the command errors ("matched no files") rather than producing an empty digest.
 
 ### `fallback_limit`
 
 ```yaml
-- { agent: arch, fallback_limit: true }
-- { checksum: package-lock.json, fallback_limit: true }   # also valid on checksum and env parts
+cache_key:
+  - node
+  - { agent: os }
+  - { agent: arch, fallback_limit: true }
+  - { checksum: package-lock.json }
 ```
 
 Marks the mandatory/optional boundary. Parts at or before the marked part are mandatory; parts after it are optional. Fallback matching drops optional parts from right to left and returns the **newest** entry matching the remaining prefix. Only one part per cache may carry the marker. Key part values must not contain the `#` character.
 
-`fallback_limit` attaches only to mapped sources (`agent`, `checksum`, `env`). A literal part is a plain scalar and cannot carry the marker — `{ literal: v1, fallback_limit: true }` is rejected as an unknown source. To put the boundary after a literal, attach the marker to the mapped part preceding the optional parts instead.
+`fallback_limit` attaches only to mapped sources (`agent`, `checksum`, `env`). A literal part is a plain scalar and cannot carry the marker — `{ literal: v1, fallback_limit: true }` is rejected as an unknown source. Keep mandatory literals before the marked part.
 
 ## Environment variables
 
@@ -80,7 +83,8 @@ Marks the mandatory/optional boundary. Parts at or before the marked part are ma
 | `BUILDKITE_AGENT_CACHE_REGISTRY` | `--registry` | Default `~` = cluster default registry |
 | `BUILDKITE_AGENT_CACHE_STORE_URL` | `--cache-store-url` | Required on self-hosted agents |
 | `BUILDKITE_CACHE_CONFIG_FILE` | `--cache-config-file` | Overrides default file resolution |
-| `BUILDKITE_CACHE_CONCURRENCY` | `--concurrency` | Default 2; `0` or negative uses all CPUs. Currently applies only to save — restore ignores it and always uses one worker per CPU |
+| `BUILDKITE_CACHE_CONCURRENCY` | `--concurrency` | Default 2 for save and restore; `0` or negative uses the Go runtime's `GOMAXPROCS` |
+| `BUILDKITE_AGENT_CACHE_FAIL_ON_ERROR` | `--cache-fail-on-error` | Default false. Fail on per-cache errors instead of logging and skipping |
 
 The commands also require the standard in-job agent environment (`BUILDKITE_AGENT_ACCESS_TOKEN`, agent endpoint), so they only work inside a running job or an environment that replicates it.
 
@@ -111,24 +115,24 @@ Per cache (in parallel, up to `--concurrency`):
 
 1. Resolve the cache key against the live environment and filesystem.
 2. Verify every target path exists (error if not).
-3. Check the registry for an existing entry at the exact key — if present, stop: "Cache already exists, not saving".
+3. Unless `--force` is set, check the registry for an existing entry at the exact address and skip saving if present.
 4. Build a single zip archive of all target paths (zstd-compressed entries, deterministic timestamps) and compute its SHA-256.
-5. Register the pending entry with the registry, upload the archive to the store under its digest (content-addressed), then commit the entry.
+5. Register the pending entry, upload the archive under its digest, then commit the entry. Current agents can reuse a blob of the same digest and size unless `--force` is set.
 
-The existence check (step 3) is not atomic with the commit (step 5): concurrent saves under the same key can both observe a miss and both upload, and the later commit replaces the earlier entry. An uncommitted upload (for example, a job killed mid-save) is discarded automatically after a few minutes.
+The existence check (step 3) is not atomic with the commit (step 5): concurrent saves under the same key can both observe a miss and both upload, and the later commit replaces the earlier entry. Configure lifecycle cleanup for incomplete uploads and orphaned objects in agent-managed stores.
 
 ## Restore lifecycle
 
-Per cache (in parallel, one worker per CPU — restore currently ignores `--concurrency`):
+Per cache (in parallel, up to `--concurrency`):
 
 1. Resolve the cache key; ask the registry for an entry — exact match first, then fallback prefix matching (newest wins) when a `fallback_limit` is set.
 2. No entry → cache miss; the command succeeds.
 3. Download the archive from the store and verify its SHA-256.
-4. Three specific blob problems — missing object, digest mismatch, unreadable archive — degrade to a cache miss and invalidate the stale registry entry so later builds skip it. Other failures (invalid configuration or store settings, registry/API errors after retries, store permission or network errors, cleanup or extraction errors) are returned as command errors and can fail the step.
+4. A missing object, digest mismatch, or failed archive verification counts as a miss. The agent attempts to invalidate stale metadata.
 5. Delete each target path (with guards against removing the working directory, home directory, or filesystem roots), then extract.
 
-Archives are portable: paths are stored relative to anchors (home directory, working directory, or volume root) that re-resolve on the restoring machine, so caches move cleanly across agents, users, and checkout directories.
+Use job-private targets. Cleanup and extraction are not transactional. Errors at either stage fail the command even without `--cache-fail-on-error`. Loading invalid configuration also fails. Per-cache errors before target changes (such as store permission failures) are logged and skipped by default.
 
 ## Entry expiry
 
-Cache entries expire automatically after a few days. An exact-key restore refreshes the expiry; fallback restores and existence checks do not. Store blobs are not deleted by Buildkite — on self-hosted stores, configure bucket lifecycle rules (keyed on last-modified time) to expire cold blobs.
+Registry entries expire three days after creation or the latest exact restore. Fallback restores and existence checks refresh neither registry expiry nor S3 retention. On self-hosted stores, configure bucket lifecycle rules keyed on last-modified time to expire cold blobs.
