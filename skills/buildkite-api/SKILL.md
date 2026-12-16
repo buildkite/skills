@@ -19,10 +19,11 @@ Do not treat REST as read-only and GraphQL as the write API. Default to REST for
 
 ## Quick Start
 
-List lightweight build records with REST:
+Set `BUILDKITE_API_TOKEN` from a secret store and disable shell tracing. Pass the header on stdin to keep the token out of curl's arguments. List lightweight build records with REST:
 
 ```bash
-curl -sS -H "Authorization: Bearer $BUILDKITE_API_TOKEN" \
+set -o pipefail
+curl -fsS -H @- <<<"Authorization: Bearer ${BUILDKITE_API_TOKEN:?}" \
   "https://api.buildkite.com/v2/organizations/my-org/pipelines/my-pipeline/builds?exclude_jobs=true&exclude_pipeline=true&per_page=5" \
   | jq '.[] | {number, state, branch}'
 ```
@@ -30,11 +31,12 @@ curl -sS -H "Authorization: Bearer $BUILDKITE_API_TOKEN" \
 Query selected nested fields with GraphQL:
 
 ```bash
-curl -sS -X POST "https://graphql.buildkite.com/v1" \
-  -H "Authorization: Bearer $BUILDKITE_API_TOKEN" \
+set -o pipefail
+curl -fsS -X POST "https://graphql.buildkite.com/v1" \
+  -H @- <<<"Authorization: Bearer ${BUILDKITE_API_TOKEN:?}" \
   -H "Content-Type: application/json" \
   -d '{"query":"{ pipeline(slug: \"my-org/my-pipeline\") { builds(first: 5) { edges { node { number state message } } } } }"}' \
-  | jq '.data.pipeline.builds.edges[].node'
+  | jq 'if (.errors | length) > 0 then error(.errors | tostring) else .data.pipeline.builds.edges[].node end'
 ```
 
 ## Authentication and access
@@ -42,7 +44,7 @@ curl -sS -X POST "https://graphql.buildkite.com/v1" \
 Pass a personal API access token as a bearer token. Scope tokens to the required organizations and grant the minimum scopes. Treat an HTTP `404` as potentially meaning either absent or unavailable: several permission-gated and feature-gated resources deliberately do not disclose existence.
 
 ```bash
-curl -sS -H "Authorization: Bearer $BUILDKITE_API_TOKEN" \
+curl -fsS -H @- <<<"Authorization: Bearer ${BUILDKITE_API_TOKEN:?}" \
   "https://api.buildkite.com/v2/organizations"
 ```
 
@@ -92,7 +94,7 @@ Use this map to select a resource family, then open the linked reference for exa
 
 ### Pagination
 
-Most REST list responses return arrays and HTTP `Link` headers. Follow the URL marked `rel="next"` rather than constructing page numbers. Keep query filters on the initial request and use the server-provided next URL thereafter.
+Most REST list responses return arrays and HTTP `Link` headers. Follow the URL marked `rel="next"` rather than constructing page numbers. Keep query filters on the initial request and use the server-provided next URL thereafter. Check that each next URL starts with `https://api.buildkite.com/v2/` before sending credentials. Disable curl URL globbing (`-g`) for array filters such as `state[]`.
 
 The Jobs API, invitations, notification services, and audit events use cursor-oriented bodies. Read records from `.items` and follow `.links.next` until it is `null`. Audit events also expose a `Link` header. Do not run array-only `jq` filters against these body shapes.
 
@@ -161,10 +163,10 @@ Separate outbound notifications from inbound source-control processing:
 
 - Create and manage an outbound webhook as a notification service through the organization notification-services REST lifecycle.
 - Enable or disable Buildkite processing of inbound GitHub events with the pipeline `github-webhooks` REST resource.
-- Register an SCM webhook for an eligible GitHub App pipeline with `POST /pipelines/{slug}/webhook`; Buildkite then creates the provider-side delivery. This is separate from the processing toggle.
+- Register an SCM webhook for an eligible GitHub App pipeline with `POST /organizations/{org.slug}/pipelines/{slug}/webhook`; Buildkite then creates the provider-side delivery. This is separate from the processing toggle.
 - Configuring an organization GitHub App connection is a separate browser and organization-administration workflow.
 
-For outbound handlers, branch on `X-Buildkite-Event` or the payload `event`. Do not assume every event has build, job, pipeline, and sender objects with an identical shape. Acknowledge quickly, process idempotently, and consult the [webhooks reference](https://buildkite.com/docs/apis/webhooks) for the selected event and current authentication fields.
+For outbound handlers, verify the configured signature or token before dispatching on the payload `event`. The signature covers the timestamp and body, not `X-Buildkite-Event`. Do not assume every event has build, job, pipeline, and sender objects with an identical shape. Acknowledge quickly and process idempotently.
 
 > For notification-service lifecycle and inbound GitHub delivery diagnosis, see `references/webhooks.md`.
 
@@ -194,7 +196,7 @@ For outbound handlers, branch on `X-Buildkite-Event` or the payload `event`. Do 
 ## Further Reading
 
 - [Buildkite REST API reference](https://buildkite.com/docs/apis/rest-api)
-- [Buildkite GraphQL API documentation](https://buildkite.com/docs/apis/graphql-api)
+- [Buildkite GraphQL API documentation](https://buildkite.com/docs/apis/graphql)
 - [Buildkite webhook events](https://buildkite.com/docs/apis/webhooks)
 - [API authentication and token management](https://buildkite.com/docs/apis/managing-api-tokens)
 - [Buildkite Docs for LLMs](https://buildkite.com/docs/llms.txt)

@@ -1,6 +1,15 @@
 # API usage patterns
 
-Keep these workflows read-first and explicit about access. Set `BUILDKITE_API_TOKEN` before running them.
+Set `BUILDKITE_API_TOKEN` from a secret store. Start each Bash script with this helper. It restricts authenticated pagination to the REST API, disables curl URL globbing, and keeps the bearer token out of command arguments.
+
+```bash
+set +x
+set -euo pipefail
+bk_rest() {
+  [[ $1 == https://api.buildkite.com/v2/* ]] || return 1
+  curl -q -gfsS --max-time 30 -H @- "$@" <<<"Authorization: Bearer ${BUILDKITE_API_TOKEN:?}"
+}
+```
 
 ## Inventory organization API posture
 
@@ -11,16 +20,15 @@ API settings and pipeline settings require organization admin and `read_organiza
 ```bash
 org="my-org"
 base="https://api.buildkite.com/v2/organizations/$org"
-auth="Authorization: Bearer $BUILDKITE_API_TOKEN"
 
 # Run these settings reads independently when authorized.
-curl -sS -H "$auth" "$base/api-settings" | jq .
-curl -sS -H "$auth" "$base/pipeline-settings" | jq .
+bk_rest "$base/api-settings" | jq .
+bk_rest "$base/pipeline-settings" | jq .
 
 # Run the Audit Events read independently when authorized.
 next="$base/audit_events"
 while [ -n "$next" ]; do
-  page=$(curl -sS -H "$auth" "$next")
+  page=$(bk_rest "$next")
   jq -c '.items[]' <<<"$page"
   next=$(jq -r '.links.next // empty' <<<"$page")
 done
@@ -33,14 +41,11 @@ Do not write either settings resource from this inventory loop. Review feature-g
 Require `write_pipelines` and pipeline access for creation. When the user supplies a repository URL and only needs a pipeline, skip repository discovery and create directly.
 
 ```bash
-set -euo pipefail
-
 org="my-org"
 cluster_id="CLUSTER_UUID"
 repository_url="git@github.com:my-org/my-repo.git"
 default_branch="main"
 base="https://api.buildkite.com/v2/organizations/$org"
-auth="Authorization: Bearer $BUILDKITE_API_TOKEN"
 
 payload=$(jq -n \
   --arg repository "$repository_url" \
@@ -53,9 +58,8 @@ payload=$(jq -n \
   configuration: "steps:\n  - label: Test\n    command: make test"
 }')
 
-curl -sS --fail-with-body -X POST -H "$auth" -H "Content-Type: application/json" \
-  "$base/pipelines" \
-  -d "$payload" | jq '{slug, web_url, repository}'
+bk_rest "$base/pipelines" --no-fail --fail-with-body -H "Content-Type: application/json" \
+  -d "$payload" | jq -e 'if .slug then {slug, web_url, repository} else error(.message // "Create failed") end'
 ```
 
 Pipeline creation validates and mutates in one request; no REST dry run exists.
@@ -67,17 +71,13 @@ Default to YAML `configuration`. Use `pipeline_template_uuid` when a template ha
 When the requested result depends on an existing GitHub connection—for example, verify access before configuring pull request builds, commit statuses, or repository webhooks—require organization admin and `read_organization_repository_connections`, then discover before creating the pipeline. Discovery supports eligible GitHub and GitHub Enterprise Server connection variants.
 
 ```bash
-set -euo pipefail
-
 org="my-org"
 connection_id="CONNECTION_UUID"
 repository="my-org/my-repo"
 base="https://api.buildkite.com/v2/organizations/$org"
-auth="Authorization: Bearer $BUILDKITE_API_TOKEN"
 
-repo=$(curl -sS --fail-with-body --get -H "$auth" \
-  --data-urlencode "repository=$repository" \
-  "$base/repository_connections/$connection_id/repositories")
+repo=$(bk_rest "$base/repository_connections/$connection_id/repositories" --get \
+  --data-urlencode "repository=$repository")
 
 jq . <<<"$repo"
 if [ "$(jq 'length' <<<"$repo")" -ne 1 ]; then
@@ -89,7 +89,7 @@ repository_url=$(jq -er '.[0].clone_url' <<<"$repo")
 default_branch=$(jq -er '.[0].default_branch' <<<"$repo")
 ```
 
-The exact repository filter is case-insensitive. Use the returned `repository_url` and `default_branch` in the create payload above only after the check succeeds. Do not block ordinary pipeline creation when discovery is unsupported; explain the remaining provider or browser prerequisite instead.
+The exact repository filter is case-insensitive. Run this check in place of the `repository_url` and `default_branch` assignments above, before building the payload. Do not block ordinary pipeline creation when discovery is unsupported; explain the remaining provider or browser prerequisite instead.
 
 ## Reconcile a notification webhook safely
 
@@ -98,42 +98,37 @@ Require `read_notification_services`, `write_notification_services`, and organiz
 ```bash
 org="my-org"
 base="https://api.buildkite.com/v2/organizations/$org/services"
-auth="Authorization: Bearer $BUILDKITE_API_TOKEN"
+export WEBHOOK_URL="${WEBHOOK_URL:?Set the expected destination securely}"
 
 next="$base"
 while [ -n "$next" ]; do
-  page=$(curl -sS --fail-with-body -H "$auth" "$next")
-  jq '.items[] | select(.provider.id == "webhook") | {
-      id, provider: .provider.id, description, enabled, scope,
-      destination: .settings.url
-    }' <<<"$page"
+  page=$(bk_rest "$next")
+  jq '.items[] | select(.provider.id == "webhook" and .settings.url == env.WEBHOOK_URL)
+    | {id, enabled, scope}' <<<"$page"
   next=$(jq -r '.links.next // empty' <<<"$page")
 done
 ```
 
-Match the destination across all pages. Show the selected service by ID, compare stable non-secret fields, then choose create, update, enable, or disable from the [notification services reference](https://buildkite.com/docs/apis/rest-api/organizations/notification-services). Never replace an omitted secret automatically and never delete a service as part of a generic reconciliation loop.
+Stop if inventory fails or multiple services match. Fetch the selected service by ID without logging the raw response (it includes the webhook token), compare stable non-secret fields, then choose create, update, enable, or disable from the [notification services reference](https://buildkite.com/docs/apis/rest-api/organizations/notification-services). Never replace an omitted secret automatically and never delete a service as part of a generic reconciliation loop.
 
 ## Trigger, monitor, and diagnose a build
 
 Require `write_builds` to create, cancel, or rebuild and `read_builds` to inspect builds. Use a bounded polling interval, stop at a terminal state, and do not rebuild automatically when the original command may have external side effects.
 
 ```bash
-set -euo pipefail
-
 org="my-org"
 pipeline="my-pipeline"
 base="https://api.buildkite.com/v2/organizations/$org/pipelines/$pipeline/builds"
-auth="Authorization: Bearer $BUILDKITE_API_TOKEN"
 
-build=$(curl -sS --fail-with-body -X POST -H "$auth" -H "Content-Type: application/json" \
-  "$base" \
+build=$(bk_rest "$base" -H "Content-Type: application/json" \
   -d '{"commit":"HEAD","branch":"main","message":"API-triggered build"}')
 number=$(jq -er '.number' <<<"$build")
 
-for attempt in $(seq 1 60); do
-  state=$(curl -sS --fail-with-body -H "$auth" \
-    "$base/$number?exclude_jobs=true&exclude_pipeline=true" | jq -er '.state')
+for ((attempt=1; attempt<=60; attempt++)); do
+  state=$(bk_rest "$base/$number?exclude_jobs=true&exclude_pipeline=true" \
+    | jq -er 'if .blocked then "blocked" else .state end')
   case "$state" in
+    blocked) printf 'Build %s is blocked; waiting for input\n' "$number" >&2; exit 1 ;;
     passed|failed|canceled|skipped|not_run) break ;;
   esac
   sleep 10
@@ -144,6 +139,7 @@ case "$state" in
   *) printf 'Timed out while build %s remained in state %s\n' "$number" "$state" >&2; exit 1 ;;
 esac
 printf 'Build %s finished in state %s\n' "$number" "$state"
+[[ $state == passed ]]
 ```
 
 Cancel a running build with `PUT $base/$number/cancel`; this stops every unfinished job in the build. Rebuild with `PUT $base/$number/rebuild` only when replaying the original commit, branch, environment, message, and pull request context is intended. To fetch current source-control state, create a new build instead.
@@ -161,23 +157,20 @@ The endpoint requires `write_builds`. Show the job to the user and get confirmat
 | `403` | Token lacks `write_builds`, or the user doesn't have permission to cancel the job | Report the missing scope or permission |
 | `404` | Job does not exist, is not visible, or is not in the nested route's build | Recheck the identifiers and access |
 
-Show the target first:
+Use `read_builds` for the preview and polling. Show the target first:
 
 ```bash
 org="my-org"
 job="0190046e-e199-453b-a302-a21a4d649d31"
-base="https://api.buildkite.com/v2/organizations/$org/jobs/$job"
-auth="Authorization: Bearer $BUILDKITE_API_TOKEN"
+job_url="https://api.buildkite.com/v2/organizations/$org/jobs/$job"
 
-curl -sS --fail-with-body -H "$auth" "$base" | jq '{id, type, name, step_key, state, web_url}'
+bk_rest "$job_url" | jq -e --arg job "$job" 'select(.id == $job) | {id, type, name, step_key, state, web_url}'
 ```
 
 After the user confirms, cancel and poll. A `422` body explains why the job cannot be canceled; report that message instead of retrying.
 
 ```bash
-set -euo pipefail
-
-response=$(curl -sS -X PUT -H "$auth" -w '\n%{http_code}' "$base/cancel")
+response=$(bk_rest "$job_url/cancel" --no-fail -X PUT -w '\n%{http_code}')
 status=${response##*$'\n'}
 body=${response%$'\n'*}
 if [ "$status" != "200" ]; then
@@ -186,12 +179,13 @@ if [ "$status" != "200" ]; then
 fi
 state=$(jq -er '.state' <<<"$body")
 
-for attempt in $(seq 1 30); do
+for ((attempt=1; attempt<=30; attempt++)); do
   [ "$state" != "canceling" ] && break
   sleep 10
-  state=$(curl -sS --fail-with-body -H "$auth" "$base" | jq -er '.state')
+  state=$(bk_rest "$job_url" | jq -er '.state')
 done
 printf 'Job %s is %s\n' "$job" "$state"
+[[ $state == canceled ]]
 ```
 
 When the build is already known, `PUT /organizations/$org/pipelines/$pipeline/builds/$build/jobs/$job/cancel` behaves the same but returns `404` if the job is not in that build. A job still `canceling` after the polling window is waiting on its agent; report it rather than canceling the build.
@@ -205,12 +199,10 @@ org="my-org"
 pipeline="my-pipeline"
 build="42"
 base="https://api.buildkite.com/v2/organizations/$org/pipelines/$pipeline/builds/$build"
-auth="Authorization: Bearer $BUILDKITE_API_TOKEN"
 
-curl -sS -H "$auth" \
-  "$base/jobs?state[]=failed&include_retried_jobs=false&per_page=100" \
+bk_rest "$base/jobs?state[]=failed&include_retried_jobs=false&per_page=100" \
   | jq '.items[] | {
-      id, name, exit_status, signal, signal_reason,
+      id, name, state, exit_status, signal, signal_reason,
       agent: (.agent | {os_id, arch, queue, connected_at, disconnected_at, lost_at, stopped_at})
     }'
 ```
@@ -218,11 +210,10 @@ curl -sS -H "$auth" \
 Use `step_key` when every job for one step is relevant, including parallel jobs, and `group_key` for every job in a group. Apply either filter independently or combine them when both constraints are intended:
 
 ```bash
-curl -sS --get -H "$auth" \
+bk_rest "$base/jobs" --get \
   --data-urlencode "step_key=test" \
   --data-urlencode "group_key=verification" \
-  --data-urlencode "per_page=100" \
-  "$base/jobs" | jq '.items[] | {id, name, state}'
+  --data-urlencode "per_page=100" | jq '.items[] | {id, name, state}'
 ```
 
 Follow each `.links.next` URL as returned so filters remain applied across cursor pages. Diagnostic fields can explain failure timing but do not prove an external side effect did not occur.
@@ -236,12 +227,10 @@ org="my-org"
 pipeline="my-pipeline"
 build="42"
 base="https://api.buildkite.com/v2/organizations/$org/pipelines/$pipeline/builds/$build"
-auth="Authorization: Bearer $BUILDKITE_API_TOKEN"
 
-curl -sS --get -H "$auth" \
+bk_rest "$base/artifacts" --get \
   --data-urlencode "state=finished" \
   --data-urlencode "path=test-results/*.xml" \
-  "$base/artifacts" \
   | jq '.[] | {id, path, state, job_id}'
 ```
 

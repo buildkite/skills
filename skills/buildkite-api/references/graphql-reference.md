@@ -9,12 +9,13 @@ Use the REST Audit Events endpoint for audit-event retrieval.
 ## Basic Query
 
 ```bash
-curl -sS -X POST "https://graphql.buildkite.com/v1" \
-  -H "Authorization: Bearer $BUILDKITE_API_TOKEN" \
+set -o pipefail
+curl -fsS -X POST "https://graphql.buildkite.com/v1" \
+  -H @- <<<"Authorization: Bearer ${BUILDKITE_API_TOKEN:?}" \
   -H "Content-Type: application/json" \
   -d '{
     "query": "query { viewer { user { name email } } }"
-  }'
+  }' | jq -e 'if (.errors | length) > 0 then error(.errors | tostring) else .data.viewer.user end'
 ```
 
 ## Cursor-Based Pagination
