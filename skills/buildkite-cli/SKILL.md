@@ -33,16 +33,16 @@ brew install buildkite/buildkite/bk
 # Authenticate (OAuth — opens a browser)
 bk auth login
 
-# Trigger a build on the current branch (pipeline auto-detected from the repo)
-bk build create
+# Trigger a build on the pipeline's default branch
+bk build create -p my-app
 
-# Watch the most recent build run
-bk build watch
+# Use the number from the returned build URL in the following commands
+bk build watch 429 -p my-app
 
 # Inspect build state, find failed jobs, and read a failed job's log
-bk build view 429 --summary
+bk build view 429 -p my-app --summary
 bk job list --pipeline my-app --build 429 --state failed
-bk job log <job-uuid>
+bk job log 0190046e-e199-453b-a302-a21a4d649d31
 ```
 
 Most build, job, artifact, and pipeline commands resolve the pipeline, branch, and most-recent build from the current git repository. Pass `-p/--pipeline` explicitly only when outside a repo or when targeting a different pipeline.
@@ -82,8 +82,8 @@ bk auth login --scopes "read_only write_builds"
 # Headless / remote machine (no browser)
 bk auth login --device
 
-# Non-interactive with an existing API token (CI/Docker)
-bk auth login --org my-org --token "$BUILDKITE_API_TOKEN"
+# CI/Docker: inject BUILDKITE_API_TOKEN from a secret store; no login needed
+BUILDKITE_ORGANIZATION_SLUG=my-org bk build list --summary
 ```
 
 | Command | Description |
@@ -101,11 +101,11 @@ On headless Linux hosts where no keychain is available, pin token storage to an 
 `bk configure` stores a manually-created API token instead of using OAuth. Use it only when OAuth is unavailable.
 
 ```bash
-bk configure --org my-org --token "$BUILDKITE_API_TOKEN"
-bk configure add --org second-org --token "$OTHER_TOKEN"   # add another org
+bk configure --org my-org               # enter the token at the masked prompt
+bk configure add --org second-org
 ```
 
-Create the token at Buildkite > avatar > **Personal Settings** > **API Access Tokens** with at least `read_builds`, `write_builds`, `read_pipelines`, and `read_artifacts` scopes.
+Create the token at Buildkite > avatar > **Personal Settings** > **API Access Tokens**. Request only the scopes needed, such as `read_builds` and `read_pipelines` for status checks. Add `write_builds` only for build changes.
 
 ### Switching organizations
 
@@ -132,7 +132,7 @@ Create, view, list, cancel, retry, rebuild, watch, and download builds.
 ### Create a build
 
 ```bash
-# Build the current branch and commit (pipeline auto-detected from the repo)
+# Build HEAD of the pipeline's default branch, not the local checkout
 bk build create
 
 # Explicit pipeline, branch, and message
@@ -184,7 +184,7 @@ Use `--summary` for metadata-only output; the API requests exclude jobs and expa
 
 ### Watch a build
 
-Stream real-time progress. Blocks until the build completes or is canceled.
+Stream build progress. A block step can stop the watch with exit code 0 before completion. Check the build state before treating it as passed.
 
 ```bash
 bk build watch                       # watch the most recent build
@@ -201,7 +201,7 @@ bk build rebuild 429            # rebuild a specific build (or most recent)
 
 ### Download build resources
 
-`bk build download` downloads a build's artifacts to the local filesystem.
+`bk build download` saves job logs and build artifacts locally. Use `bk artifacts download` for artifacts alone.
 
 ```bash
 bk build download 429 -p my-app
@@ -210,8 +210,11 @@ bk build download --mine          # most recent build by the current user
 
 ### Trigger and follow
 
+On v3.73.0+, capture the created build number rather than watching whichever build is newest on the local branch.
+
 ```bash
-bk build create -p my-app -b main && bk build watch -p my-app
+number=$(bk api /pipelines/my-app/builds -f commit=HEAD -f branch=main --jq '.number') &&
+  [[ $number =~ ^[0-9]+$ ]] && bk build watch "$number" -p my-app
 ```
 
 ## Jobs
@@ -222,7 +225,7 @@ Inspect and act on individual jobs. Jobs are addressed by UUID — `bk job log` 
 
 ```bash
 bk job log 0190046e-e199-453b-a302-a21a4d649d31
-bk job log <job-uuid> --no-timestamps   # strip timestamp prefixes
+bk job log 0190046e-e199-453b-a302-a21a4d649d31 --no-timestamps
 ```
 
 ### List jobs
@@ -238,11 +241,11 @@ bk job list --build 429 --step-key test
 bk job list --build 429 --group-key verification
 ```
 
-Without `--build`, the command searches across recent builds and extracts their embedded jobs:
+Without `--build`, the command extracts jobs from recent builds unless `--queue` is set. A queue-only search uses GraphQL across the organization. The same queue key can match multiple clusters.
 
 ```bash
 bk job list --queue test-queue --state running
-bk job list --duration ">10m" --order-by duration --no-limit
+bk job list -p my-app --since 24h --duration ">10m" --order-by duration
 ```
 
 `--step-key` and `--group-key` require `--build` and can be combined. `--limit` caps the total jobs emitted, not the API page size. Use `--no-limit` to follow every cursor page; the CLI preserves all server-side filters across cursor pages. `--since` and `--until` cannot be combined with `--build`.
@@ -250,11 +253,12 @@ bk job list --duration ">10m" --order-by duration --no-limit
 ### Retry, cancel, unblock, reprioritize
 
 ```bash
-bk job retry <job-uuid>           # each job UUID can be retried once
-bk job cancel <job-uuid>          # cancel one job; prompts for confirmation
-bk job unblock <job-uuid>         # unblock a blocked step
-bk job unblock <job-uuid> --data '{"release": "true"}'   # with block-step fields
-bk job reprioritize <job-uuid> 10 # raise scheduling priority
+# Choose one action after confirming the job and any side effects
+bk job retry "$JOB_UUID"           # each job UUID can be retried once
+bk job cancel "$JOB_UUID"          # cancel one job; prompts for confirmation
+bk job unblock "$JOB_UUID"         # unblock a blocked step
+bk job unblock "$JOB_UUID" --data '{"release": "true"}'   # with block-step fields
+bk job reprioritize "$JOB_UUID" 10 # raise scheduling priority
 ```
 
 `bk job cancel` stops one job; `bk build cancel` stops every unfinished job. Other jobs are not canceled directly, but unless the step has `soft_fail`, the canceled job fails the build and can trigger fast-fail (`cancel_on_build_failing`) on other steps. Before canceling, read that one job with `bk api /jobs/<job-uuid>` (or MCP `get_job`) and show the user its name and state. Pass the global `--yes` (`bk job --yes cancel <job-uuid>`) only after the user has confirmed that job. A running job stays `canceling` until its agent finishes. Since v3.62.0 the command uses the REST job cancel endpoint and prints `Job canceling: <url>` for a running job and `Job canceled: <url>` otherwise; v3.61.1 and earlier print `Job canceled: <url>` in both cases. Either way, reread the job before reporting it stopped.
@@ -264,7 +268,7 @@ bk job reprioritize <job-uuid> 10 # raise scheduling priority
 ```bash
 bk build list --summary --state failed -p my-app
 bk job list --pipeline my-app --build 429 --state failed
-bk job log <job-uuid>
+bk job log 0190046e-e199-453b-a302-a21a4d649d31
 ```
 
 ## Pipelines
@@ -319,31 +323,31 @@ bk pipeline validate --file .buildkite/deploy.yml
 
 ### Convert from another CI system
 
-Convert GitHub Actions, Bitbucket, CircleCI, Jenkins, GitLab (beta), Harness (beta), or Bitrise (beta) config to Buildkite YAML. No login required.
+`bk pipeline convert` sends the entire file to a public conversion API without login. Remove secrets and confirm permission to share the source first. Check for an existing output file before conversion; the CLI overwrites it.
 
 ```bash
 bk pipeline convert -F .github/workflows/ci.yml          # vendor auto-detected
 bk pipeline convert -F .gitlab-ci.yml --vendor gitlab    # specify when ambiguous
-cat .circleci/config.yml | bk pipeline convert --vendor circleci
+bk pipeline convert -F .circleci/config.yml
 ```
 
-Output defaults to `.buildkite/pipeline.<vendor>.yml` (stdout when reading from stdin). Use `-o/--output` for a custom path.
+Output defaults to `.buildkite/pipeline.<vendor>.yml`. Use `-o/--output` for a custom path in an existing directory.
 
 > For converting pipelines from other CI systems in depth, see the **buildkite-migration** skill.
 
 ## Secrets
 
-Manage cluster-scoped secrets. All secret commands require `--cluster-uuid`.
+Manage cluster-scoped secrets. Set `CLUSTER_UUID` to the target cluster and `SECRET_UUID` to the secret ID for get, update, or delete. Run only the requested operation.
 
 ```bash
 # Create (omit --value to enter it via a masked prompt)
-bk secret create --cluster-uuid <uuid> --key MY_SECRET --value "$TOKEN"
+bk secret create --cluster-uuid "$CLUSTER_UUID" --key MY_SECRET
 
 # List, view, update, delete
-bk secret list --cluster-uuid <uuid>
-bk secret get --cluster-uuid <uuid> --secret-id <secret-uuid>
-bk secret update --cluster-uuid <uuid> --secret-id <secret-uuid> --update-value
-bk secret delete --cluster-uuid <uuid> --secret-id <secret-uuid>
+bk secret list --cluster-uuid "$CLUSTER_UUID"
+bk secret get --cluster-uuid "$CLUSTER_UUID" --secret-id "$SECRET_UUID"
+bk secret update --cluster-uuid "$CLUSTER_UUID" --secret-id "$SECRET_UUID" --update-value
+bk secret delete --cluster-uuid "$CLUSTER_UUID" --secret-id "$SECRET_UUID"
 ```
 
 **Naming rules:** keys may contain only letters, numbers, and underscores, and cannot begin with `buildkite` or `bk` (case-insensitive). Exception: `BUILDKITE_API_TOKEN`. Pass `--description` and an access `--policy` (YAML) on create or update.
@@ -356,9 +360,9 @@ List and download build artifacts. The command is `bk artifacts` (plural). Build
 
 ```bash
 bk artifacts list                              # most recent build
-bk artifacts list 429 -j <job-uuid>            # a specific job in a build
+bk artifacts list 429 -j "$JOB_UUID"           # a specific job in a build
 bk artifacts download --build 429              # all artifacts for a build
-bk artifacts download <artifact-id> --build 429
+bk artifacts download "${ARTIFACT_ID:?Set ARTIFACT_ID}" --build 429
 ```
 
 > There is no `bk artifacts upload`. Upload artifacts from within a job step with `buildkite-agent artifact upload` (see the **buildkite-agent-runtime** skill). For `artifact_paths:` in pipeline YAML, see the **buildkite-pipelines** skill.
@@ -370,21 +374,20 @@ The CLI manages clusters, queues, and cluster maintainers directly:
 ```bash
 bk cluster list
 bk cluster create --name "Production"
-bk queue list <cluster-uuid>
-bk queue create <cluster-uuid> --key deploy
-bk queue pause <cluster-uuid> <queue-uuid>     # stop dispatching to a queue
+bk queue list "$CLUSTER_UUID"
+bk queue create "$CLUSTER_UUID" --key deploy
+bk queue pause "$CLUSTER_UUID" "$QUEUE_UUID"     # stop dispatching to a queue
 ```
 
-Full CRUD exists for `bk cluster`, `bk queue`, and `bk maintainer`. See `references/command-reference.md` for the command list.
+See `references/command-reference.md` for cluster and queue management and for listing, adding, or removing maintainers.
 
 ## Local Agent
 
-`bk agent run` downloads the agent, creates a temporary cluster token, and runs an ephemeral `buildkite-agent` locally — useful for testing pipeline changes against your own machine. Everything is cleaned up on Ctrl+C.
+`bk agent run` downloads the agent and creates a temporary cluster token. Use a dedicated, trusted self-hosted queue: any eligible job can run on the local machine. Check for token revocation warnings on exit.
 
 ```bash
-bk agent run                      # latest agent on the Default cluster
-bk agent run --queue deploy       # listen on a specific queue
-bk agent install                  # install the binary + a starter config
+bk agent run --queue local-test
+bk agent install --no-token       # install only the binary
 ```
 
 `bk agent list/view/pause/resume/stop` manage registered agents in the org.
@@ -395,7 +398,7 @@ bk agent install                  # install the binary + a starter config
 bk browse                 # open the current pipeline (filtered to the branch)
 bk browse 429 -n          # print the build URL instead of opening it
 bk init                   # scaffold a starter pipeline.yaml
-bk package push <registry-slug> --file-path pkg.tar.gz
+bk package push my-files --file-path pkg.tar.gz
 bk user invite alice@example.com bob@example.com
 bk skill add buildkite-api   # install a Buildkite skill into the current agent
 ```
@@ -412,7 +415,7 @@ Make direct REST or GraphQL calls with `bk api`. It works like `gh api` from v3.
 bk api '/pipelines/my-app/builds/429?exclude_jobs=true&exclude_pipeline=true'
 
 # Fields: -f sends a string, -F converts true/false/null/integers and reads @file.
-# Fields with no -X send a POST with a JSON body; add -X GET to send them as query parameters
+# REST fields default to POST unless paginating; use -X GET for query parameters
 bk api /builds -X GET -f state=running --jq '.[].number'
 
 # Creates a build (POST)
@@ -444,9 +447,9 @@ When the Buildkite MCP server is available, prefer MCP tools for read operations
 | `bk artifacts list` / `download` | `list_artifacts_for_build`, `get_artifact` | |
 | `bk cluster list` | `list_clusters` | |
 | `bk auth status` | `current_user`, `access_token` | |
-| `bk build watch` / `download` | — | CLI only |
+| `bk build watch` | `wait_for_build` | Polls for up to 45 seconds per call; check the returned state even when `finished` is true |
 | `bk job cancel` | `cancel_job` | Server v1.27.0+, not in read-only mode; pass `org_slug` and `job_id`, plus `pipeline_slug` and `build_number` together or neither. Same confirmation and recheck rules as the CLI. Fall back to `bk job cancel` when the server does not list the tool |
-| `bk job retry` / `unblock` | — | CLI only |
+| `bk job retry` / `unblock` | `retry_job` / `unblock_job` | When offered by a write-enabled server; confirm side effects first |
 | `bk secret *`, `bk package push`, `bk agent run` | — | CLI only |
 | `bk api` | — | Use MCP tools for reads; CLI for custom calls |
 
@@ -457,11 +460,11 @@ When the Buildkite MCP server is available, prefer MCP tools for read operations
 | Using full build responses for status polling | Downloads jobs, pipeline details, artifacts, and annotations repeatedly | Use `bk build view --summary` or `bk build list --summary` |
 | Omitting `--build` when the build number is known | Scans recent build responses and extracts their embedded jobs | Use `bk job list --pipeline my-app --build 429`, or MCP `list_jobs` |
 | Running `bk` commands before authenticating | Commands fail with authentication errors | Run `bk auth login` (or `bk configure` with a token) first |
-| Running `bk auth login` in Docker/CI expecting a browser | Hangs — no browser or keychain available | Use `bk auth login --org my-org --token "$TOKEN"`, or `--device` for headless |
+| Running `bk auth login` in Docker/CI expecting a browser | No browser or keychain available | Inject `BUILDKITE_API_TOKEN` and set `BUILDKITE_ORGANIZATION_SLUG` |
 | Passing `-p`/`-b` to `bk job log` | Flags are deprecated and ignored — job UUIDs are self-contained | Pass only the job UUID |
 | Retrying a job UUID that was already retried | API returns 422 — each UUID retries once | Use the new job UUID returned by the first retry |
 | Creating secrets with keys starting with `buildkite`/`bk` | Creation fails — reserved prefix | Choose another name (exception: `BUILDKITE_API_TOKEN`) |
-| Passing secret values literally in `--value` | Values persist in shell history and process list | Use env var references (`--value "$TOKEN"`) or the masked prompt |
+| Passing credentials via `--value` or `--token` | Even expanded shell variables appear in process arguments | Use masked prompts or pipe secret data to `bk secret create --value-file -` when supported |
 | Running `bk build cancel` to stop one stuck job | Every unfinished job in the build is canceled | Run `bk job cancel <job-uuid>` for the confirmed job |
 | Running `bk build cancel` on a finished build | API errors — only scheduled/running/failing builds cancel | Check state with `bk build view --summary` first |
 | Assuming `bk artifacts upload` exists | No such command | Upload from a job with `buildkite-agent artifact upload` |
