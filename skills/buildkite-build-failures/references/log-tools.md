@@ -52,7 +52,7 @@ A non-zero `context` overrides `before_context` and `after_context`. Set `contex
 ## Inverted and Reverse Search
 
 - `invert_match: true` returns entries that do not match the pattern. Use it only with a narrow pattern and a `limit`, for example to remove progress lines from a noisy section.
-- `reverse: true` searches backward from the end of the log. With `seek_start`, it searches backward from that row. Use it to find the most recent earlier occurrence of a setup step before a known failure row.
+- `reverse: true` searches backward from the end of the log when `seek_start` is zero or omitted. Set a positive `seek_start` to search backward from a known failure row.
 
 ## Running Builds and Cache
 
@@ -63,7 +63,7 @@ The server caches log data:
 - Set `cache_ttl` to a Go duration, such as `"10s"`, to change the TTL for a running job.
 - Set `force_refresh: true` only when the latest output of a running job is necessary.
 
-For a running build, call `wait_for_build`. It polls for up to 45 seconds. When it returns `finished: false`, call it again. After about ten calls, stop and report the build as still running with its elapsed time.
+For a running build, call `wait_for_build`. It polls for up to 45 seconds. When it returns `finished: false`, call it again. After about ten calls, stop and report `build_elapsed_seconds`. Check the state even when `finished: true`: a build waiting at a block step also ends the wait.
 
 ## Token Cost per Call
 
