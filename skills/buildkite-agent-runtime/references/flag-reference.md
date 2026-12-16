@@ -1,436 +1,168 @@
-# Buildkite Agent Runtime — Complete Flag Reference
+# Buildkite Agent Runtime — Flag Reference
 
-Exhaustive flag tables for every `buildkite-agent` subcommand used inside job steps. The SKILL.md contains the most common flags inline; this file has the full set.
+Selected flags for agent v3.138 and v4.22. Check `buildkite-agent <command> --help` on the job's agent for version-specific options. Defaults below assume no configuration overrides.
+
+## Shared flags
+
+Let the job supply credentials. Commands that talk to the Buildkite API use the agent **access** token, not an agent registration token. Do not pass tokens in command arguments. `env` uses the local Job API and `lock` uses the local Agent API instead.
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--agent-access-token` | `$BUILDKITE_AGENT_ACCESS_TOKEN` | Authenticate API requests |
+| `--endpoint` | agent endpoint | Override the agent API endpoint |
+| `--no-color` | `false` | Disable colored output |
+| `--debug` | `false` | Enable debug logging; avoid around secrets |
 
 ## annotate
 
-```
-buildkite-agent annotate [body] [options...]
-```
+Pass the body as an argument or via stdin. Omit the body to update only the style of an existing annotation.
 
-| Flag | Short | Default | Description |
-|------|-------|---------|-------------|
-| `--style` | `-s` | `default` | Annotation style: `default`, `info`, `warning`, `error`, `success` |
-| `--context` | `-c` | random UUID | Unique context key — reusing replaces the annotation |
-| `--append` | — | `false` | Append content to existing annotation with same context |
-| `--priority` | — | `3` | Display priority (1-10), higher numbers shown first |
-| `--job` | — | current job | Job UUID to annotate |
-| `--agent-access-token` | — | from env | Agent registration token |
-| `--endpoint` | — | from config | Agent API endpoint |
-| `--no-color` | — | `false` | Disable colored output |
-| `--debug` | — | `false` | Enable debug logging |
-
-Body can be passed as a positional argument, piped from stdin, or read from a file via redirection.
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--style` | unset | `info`, `warning`, `error`, or `success` |
+| `--context` | shared default context | Identifier up to 100 characters; reuse to replace |
+| `--append` | `false` | Append content to the same context |
+| `--priority` | `3` | Display priority from 1 to 10, highest first |
+| `--job` | current job | Originating job UUID |
+| `--scope` | `build` | Display on the build or `job` |
 
 ## artifact upload
 
-```
-buildkite-agent artifact upload <pattern> [destination] [options...]
-```
+Quote patterns, including lists: `buildkite-agent artifact upload 'logs/*.log;dist/**/*'`. For a literal filename containing `;`, use both `--literal` and `--delimiter ''`.
 
-| Flag | Short | Default | Description |
-|------|-------|---------|-------------|
-| `--job` | — | `$BUILDKITE_JOB_ID` | Job UUID to associate artifacts with |
-| `--content-type` | — | auto-detected | MIME type for uploaded files |
-| `--literal` | — | `false` | Treat the upload path as a literal file path, not a glob pattern |
-| `--glob-resolve-follow-symlinks` | — | `false` | Follow symbolic links when resolving globs |
-| `--upload-skip-symlinks` | — | `false` | Skip symbolic links entirely |
-| `--agent-access-token` | — | from env | Agent registration token |
-| `--endpoint` | — | from config | Agent API endpoint |
-| `--debug` | — | `false` | Enable debug logging |
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--job` | current job | Associate uploads with this job UUID |
+| `--content-type` | auto-detected | Set the MIME type |
+| `--literal` | `false` | Disable glob expansion |
+| `--delimiter` | `;` | Split the argument into multiple paths |
+| `--glob-resolve-follow-symlinks` | `false` | Follow directory symlinks when resolving globs |
+| `--upload-skip-symlinks` | `false` | Skip file symlinks after glob resolution |
 
-Multiple glob patterns can be separated by `;` in the positional argument: `"logs/*.log;dist/**/*"`.
+## artifact download, search and shasum
 
-## artifact download
+Use `artifact download QUERY DESTINATION` to fetch files, `artifact search QUERY` to list matches, and `artifact shasum QUERY` to print the hash of a single match.
 
-```
-buildkite-agent artifact download <query> <destination> [options...]
-```
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--step` | all steps | Narrow the query by step key, label or job ID |
+| `--build` | current build | Select a build UUID |
+| `--include-retried-jobs` | `false` | Include artifacts from earlier attempts |
+| `--format` | `%j %p %c\n` | Search only: use `%p\n` for one path per line |
+| `--allow-empty-results` | `false` | Search only: succeed on no matches |
+| `--sha256` | `false` | Shasum only: request SHA-256 instead of SHA-1; fail if unavailable |
 
-| Flag | Short | Default | Description |
-|------|-------|---------|-------------|
-| `--step` | — | all steps | Step key or UUID to scope downloads to |
-| `--build` | — | current build | Build UUID to download from |
-| `--include-retried-jobs` | — | `false` | Include artifacts from retried job attempts |
-| `--agent-access-token` | — | from env | Agent registration token |
-| `--endpoint` | — | from config | Agent API endpoint |
-| `--debug` | — | `false` | Enable debug logging |
+## meta-data set, get, exists and keys
 
-Quote wildcard queries to prevent shell expansion: `"pkg/*.tar.gz"` not `pkg/*.tar.gz`.
+Pass a nonblank value to `set` as the second argument or via stdin. `exists` returns 0 for a present key and 100 for an absent key. Treat other nonzero statuses as errors. `keys` prints one key per line.
 
-## artifact search
-
-```
-buildkite-agent artifact search <query> [options...]
-```
-
-| Flag | Short | Default | Description |
-|------|-------|---------|-------------|
-| `--step` | — | all steps | Step key or UUID to scope search to |
-| `--build` | — | current build | Build UUID to search within |
-| `--format` | — | default | Output format template (e.g., `%p\n` for path per line) |
-| `--include-retried-jobs` | — | `false` | Include artifacts from retried job attempts |
-| `--agent-access-token` | — | from env | Agent registration token |
-| `--endpoint` | — | from config | Agent API endpoint |
-| `--debug` | — | `false` | Enable debug logging |
-
-## artifact shasum
-
-```
-buildkite-agent artifact shasum <query> [options...]
-```
-
-| Flag | Short | Default | Description |
-|------|-------|---------|-------------|
-| `--sha256` | — | `false` | Return SHA-256 hash instead of SHA-1 |
-| `--step` | — | all steps | Step key or UUID to scope to |
-| `--build` | — | current build | Build UUID |
-| `--agent-access-token` | — | from env | Agent registration token |
-| `--endpoint` | — | from config | Agent API endpoint |
-| `--debug` | — | `false` | Enable debug logging |
-
-SHA-256 is only available for artifacts uploaded after SHA-256 support was added. Older artifacts only have SHA-1.
-
-## meta-data set
-
-```
-buildkite-agent meta-data set <key> [value] [options...]
-```
-
-| Flag | Short | Default | Description |
-|------|-------|---------|-------------|
-| `--job` | — | current job | Job UUID for context |
-| `--build` | — | current build | Build UUID |
-| `--agent-access-token` | — | from env | Agent registration token |
-| `--endpoint` | — | from config | Agent API endpoint |
-| `--debug` | — | `false` | Enable debug logging |
-
-Value can be passed as second positional argument, piped from stdin, or redirected from a file. Value must be a non-empty string.
-
-## meta-data get
-
-```
-buildkite-agent meta-data get <key> [options...]
-```
-
-| Flag | Short | Default | Description |
-|------|-------|---------|-------------|
-| `--default` | — | — | Default value if key does not exist (prevents non-zero exit) |
-| `--job` | — | current job | Job UUID for context |
-| `--build` | — | current build | Build UUID |
-| `--agent-access-token` | — | from env | Agent registration token |
-| `--endpoint` | — | from config | Agent API endpoint |
-| `--debug` | — | `false` | Enable debug logging |
-
-Without `--default`, exits with a non-zero code if the key does not exist.
-
-## meta-data exists
-
-```
-buildkite-agent meta-data exists <key> [options...]
-```
-
-| Flag | Short | Default | Description |
-|------|-------|---------|-------------|
-| `--job` | — | current job | Job UUID for context |
-| `--build` | — | current build | Build UUID |
-| `--agent-access-token` | — | from env | Agent registration token |
-| `--endpoint` | — | from config | Agent API endpoint |
-| `--debug` | — | `false` | Enable debug logging |
-
-Returns exit code `0` if key exists, `100` if not.
-
-## meta-data keys
-
-```
-buildkite-agent meta-data keys [options...]
-```
-
-| Flag | Short | Default | Description |
-|------|-------|---------|-------------|
-| `--build` | — | current build | Build UUID |
-| `--agent-access-token` | — | from env | Agent registration token |
-| `--endpoint` | — | from config | Agent API endpoint |
-| `--debug` | — | `false` | Enable debug logging |
-
-Outputs one key per line.
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--job` | current job | Use the job's build |
+| `--build` | current build | Override the job's build by UUID for reads only; `set` has no `--build` |
+| `--default` | none | `get` only: return a fallback on a missing key, not on general API errors |
 
 ## pipeline upload
 
-```
-buildkite-agent pipeline upload [file] [options...]
-```
+Specify files explicitly or supply YAML or JSON on stdin. Without either, the agent searches conventional paths such as `.buildkite/pipeline.yml`. Check generated data before uploading; secret detection cannot identify every credential.
 
-| Flag | Short | Default | Description |
-|------|-------|---------|-------------|
-| `--replace` | — | `false` | Replace remaining pipeline steps instead of appending |
-| `--no-interpolation` | — | `false` | Skip `$VARIABLE` interpolation in the uploaded YAML |
-| `--dry-run` | — | `false` | Output the parsed pipeline without uploading |
-| `--reject-secrets` | — | `false` | Reject upload if plain-text secrets are detected |
-| `--job` | — | current job | Job UUID |
-| `--agent-access-token` | — | from env | Agent registration token |
-| `--endpoint` | — | from config | Agent API endpoint |
-| `--debug` | — | `false` | Enable debug logging |
-
-If no file is specified, looks for `.buildkite/pipeline.yml`, `.buildkite/pipeline.json`, `buildkite.yml`, or `buildkite.json`. Pipeline is limited to 500 steps per upload.
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--replace` | `false` | Replace remaining steps rather than insert after the upload step |
+| `--no-interpolation` | `false` | Skip agent variable expansion; does not prevent shell expansion |
+| `--dry-run` | `false` | Print the parsed pipeline without uploading; output can expose interpolated values |
+| `--format` | `json` | Dry run output: `json` or `yaml` |
+| `--reject-secrets` | `false` | v3: reject detected secrets instead of warning |
+| `--allow-secrets` | `false` | v4: opt out of rejection; leave disabled |
+| `--job` | current job | Upload from this job UUID |
 
 ## oidc request-token
 
-```
-buildkite-agent oidc request-token [options...]
-```
+Capture stdout with shell tracing disabled or pipe directly to a tool that accepts tokens on stdin.
 
-| Flag | Short | Default | Description |
-|------|-------|---------|-------------|
-| `--audience` | — | Buildkite endpoint | Target service URL for the token's `aud` claim |
-| `--lifetime` | — | `0` (API default) | Token lifetime in seconds. When 0 or omitted, the API chooses a default lifetime |
-| `--claim` | — | — | Comma-separated optional claims to include (e.g., `organization_id,pipeline_id`) |
-| `--aws-session-tag` | — | — | Comma-separated claims to map as AWS session tags |
-| `--job` | — | current job | Job UUID |
-| `--agent-access-token` | — | from env | Agent registration token |
-| `--endpoint` | — | from config | Agent API endpoint |
-| `--debug` | — | `false` | Enable debug logging |
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--audience` | API default | Set the token's `aud` claim |
+| `--lifetime` | `0` | Seconds; zero requests the API's default lifetime |
+| `--claim` | none | Repeat for additional claims |
+| `--aws-session-tag` | none | Repeat for claims to map to AWS session tags |
+| `--format` | `jwt` | Token output format: `jwt` or `gcp` |
+| `--job` | current job | Job UUID to claim |
+| `--skip-redaction` | `false` | Disable token redaction; leave disabled |
 
-Token is printed to stdout. Pipe or capture with `$()`.
+## step get, update and cancel
 
-## step get
+Use `step get --format json` without an attribute for the whole step. Pass an attribute and value to `step update` or pipe the value on stdin. Changing a running step's label can leave an old commit status under the original label.
 
-```
-buildkite-agent step get <attribute> [options...]
-```
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--step` | `$BUILDKITE_STEP_ID` | Step key or step UUID |
+| `--build` | current build | Build UUID for step key lookup |
+| `--format` | unset | `get`: use `json` for complex attributes |
+| `--append` | `false` | `update`: append instead of replacing |
+| `--force` | `false` | `cancel`: mark unfinished jobs canceled after the grace period, even if artifact uploads are incomplete |
+| `--force-grace-period-seconds` | v3: `10`, v4: `15` | `cancel --force`: seconds to wait for uploads |
 
-| Flag | Short | Default | Description |
-|------|-------|---------|-------------|
-| `--step` | — | `$BUILDKITE_STEP_ID` | Step key or UUID (**required**) |
-| `--build` | — | current build | Build UUID |
-| `--format` | — | — | Output format (use `json` for complex attributes) |
-| `--agent-access-token` | — | from env | Agent registration token |
-| `--endpoint` | — | from config | Agent API endpoint |
-| `--debug` | — | `false` | Enable debug logging |
+## lock acquire, release, do, done and get
 
-## step update
+Use only on one machine with the `agent-api` experiment enabled and the same agent socket directory. These commands do not coordinate separate hosts.
 
-```
-buildkite-agent step update <attribute> <value> [options...]
-```
+- `lock acquire KEY` waits for exclusive access and prints a token. Pass it to `lock release KEY TOKEN` on exit.
+- `lock do KEY` prints `do` for the worker or waits for `lock done KEY` and prints `done`. Only the worker should mark successful completion. A timeout is an error, not completion.
+- `lock get KEY` prints the current value or an empty string for an unused key. Use only for inspection: the value can change immediately.
 
-| Flag | Short | Default | Description |
-|------|-------|---------|-------------|
-| `--step` | — | `$BUILDKITE_STEP_ID` | Step key or UUID (**required**) |
-| `--build` | — | current build | Build UUID |
-| `--append` | — | `false` | Append to existing value instead of replacing |
-| `--agent-access-token` | — | from env | Agent registration token |
-| `--endpoint` | — | from config | Agent API endpoint |
-| `--debug` | — | `false` | Enable debug logging |
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--lock-scope` | `machine` | Only supported scope |
+| `--sockets-path` | agent socket directory | Directory containing the Agent API sockets |
+| `--lock-wait-timeout` | `0` (unbounded) | `acquire` and `do`: bound the wait, e.g. `5m`. Does not expire a held lock |
 
-## step cancel
+## env dump, get, set and unset
 
-```
-buildkite-agent step cancel [options...]
-```
+`dump` and `get` without names expose the entire job environment. Never log or persist it. Request specific non-sensitive names instead. Changes affect subsequent phases, not the calling shell.
 
-| Flag | Short | Default | Description |
-|------|-------|---------|-------------|
-| `--step` | — | `$BUILDKITE_STEP_ID` | Step key or UUID to cancel (**required**) |
-| `--build` | — | current build | Build UUID |
-| `--force` | — | `false` | Force cancel even if the step is running |
-| `--force-grace-period-seconds` | — | — | Grace period before force cancellation |
-| `--agent-access-token` | — | from env | Agent registration token |
-| `--endpoint` | — | from config | Agent API endpoint |
-| `--debug` | — | `false` | Enable debug logging |
+| Command | Flag | Default | Description |
+|---------|------|---------|-------------|
+| `env dump` | `--format` | `json` | JSON output; `json-pretty` for indented JSON |
+| `env get` | `--format` | `plain` | One key prints its value; multiple keys print `KEY=value`. Also accepts `json` and `json-pretty` |
+| `env set`, `env unset` | `--input-format` | `plain` | Supply `KEY=value` pairs to set or names to unset; use `json` for JSON input |
+| `env set`, `env unset` | `--output-format` | `plain` | Use `quiet` to suppress output, or `json` or `json-pretty` for structured output |
 
-## lock acquire
+## secret get and redactor add
 
-```
-buildkite-agent lock acquire <name> [options...]
-```
+Treat secret output as data, never shell code. Use `--format json` for multiple secrets and parse with a JSON parser. Register external values before use; redaction does not protect artifacts, annotations or transformed values.
 
-| Flag | Short | Default | Description |
-|------|-------|---------|-------------|
-| `--lock-wait-timeout` | — | — (wait forever) | Maximum wait duration (e.g. `30s`, `5m`) |
-| `--agent-access-token` | — | from env | Agent registration token |
-| `--endpoint` | — | from config | Agent API endpoint |
-| `--debug` | — | `false` | Enable debug logging |
-
-Returns a lock token (string) that must be passed to `lock release`.
-
-## lock release
-
-```
-buildkite-agent lock release <name> <token> [options...]
-```
-
-| Flag | Short | Default | Description |
-|------|-------|---------|-------------|
-| `--agent-access-token` | — | from env | Agent registration token |
-| `--endpoint` | — | from config | Agent API endpoint |
-| `--debug` | — | `false` | Enable debug logging |
-
-## lock do
-
-```
-buildkite-agent lock do <name> [options...]
-```
-
-Returns `do` if the lock was acquired (caller should do the work, then call `lock done`). Returns `done` if another process already completed the work.
-
-| Flag | Short | Default | Description |
-|------|-------|---------|-------------|
-| `--agent-access-token` | — | from env | Agent registration token |
-| `--endpoint` | — | from config | Agent API endpoint |
-| `--debug` | — | `false` | Enable debug logging |
-
-## lock done
-
-```
-buildkite-agent lock done <name> [options...]
-```
-
-Marks a `do`-style lock as completed. Other callers of `lock do` will now receive `done`.
-
-| Flag | Short | Default | Description |
-|------|-------|---------|-------------|
-| `--agent-access-token` | — | from env | Agent registration token |
-| `--endpoint` | — | from config | Agent API endpoint |
-| `--debug` | — | `false` | Enable debug logging |
-
-## lock get
-
-```
-buildkite-agent lock get <name> [options...]
-```
-
-Returns the current state of a `do`-style lock: `do` (not yet completed) or `done` (completed).
-
-| Flag | Short | Default | Description |
-|------|-------|---------|-------------|
-| `--agent-access-token` | — | from env | Agent registration token |
-| `--endpoint` | — | from config | Agent API endpoint |
-| `--debug` | — | `false` | Enable debug logging |
-
-## env dump
-
-```
-buildkite-agent env dump [options...]
-```
-
-Outputs all environment variables as JSON to stdout.
-
-| Flag | Short | Default | Description |
-|------|-------|---------|-------------|
-| `--format` | — | `json` | Output format |
-| `--agent-access-token` | — | from env | Agent registration token |
-| `--debug` | — | `false` | Enable debug logging |
-
-## env get
-
-```
-buildkite-agent env get <keys...> [options...]
-```
-
-| Flag | Short | Default | Description |
-|------|-------|---------|-------------|
-| `--format` | — | — | Output format: `plain` (key=value), `json`, `json-pretty` |
-| `--agent-access-token` | — | from env | Agent registration token |
-| `--debug` | — | `false` | Enable debug logging |
-
-Accepts one or more variable names as positional arguments.
-
-## env set
-
-```
-buildkite-agent env set KEY=value [...] [options...]
-```
-
-Sets environment variables for subsequent hook phases and the command phase. Does not affect the current running script. Accepts multiple `KEY=value` pairs. Can also read a JSON object from stdin with `--input-format=json`.
-
-| Flag | Short | Default | Description |
-|------|-------|---------|-------------|
-| `--input-format` | — | — | Input format when reading from stdin: `json` |
-| `--output-format` | — | — | Output format: `quiet` to suppress output |
-| `--agent-access-token` | — | from env | Agent registration token |
-| `--debug` | — | `false` | Enable debug logging |
-
-## env unset
-
-```
-buildkite-agent env unset <key> [options...]
-```
-
-Removes an environment variable from subsequent hook phases.
-
-| Flag | Short | Default | Description |
-|------|-------|---------|-------------|
-| `--agent-access-token` | — | from env | Agent registration token |
-| `--debug` | — | `false` | Enable debug logging |
-
-## secret get
-
-```
-buildkite-agent secret get <key...> [options...]
-```
-
-| Flag | Short | Default | Description |
-|------|-------|---------|-------------|
-| `--format` | — | `default` | Output format: `default` (single secret prints value, multiple prints JSON), `json`, or `env` (KEY="value" pairs) |
-| `--skip-redaction` | — | `false` | Do not register the value with the log redactor |
-| `--job` | — | current job | Job UUID |
-| `--agent-access-token` | — | from env | Agent registration token |
-| `--endpoint` | — | from config | Agent API endpoint |
-| `--debug` | — | `false` | Enable debug logging |
-
-Accepts one or more secret names. With `--format env`, outputs `KEY="value"` pairs suitable for `eval` or `source`.
-
-## redactor add
-
-```
-buildkite-agent redactor add [options...]
-```
-
-Reads the value to redact from stdin. All subsequent log output containing this value will show `[REDACTED]`.
-
-| Flag | Short | Default | Description |
-|------|-------|---------|-------------|
-| `--agent-access-token` | — | from env | Agent registration token |
-| `--debug` | — | `false` | Enable debug logging |
+| Command | Flag | Default | Description |
+|---------|------|---------|-------------|
+| `secret get` | `--format` | `default` | One key prints its value; multiple keys return JSON. Also accepts `json` and `env` |
+| `secret get` | `--skip-redaction` | `false` | Disable registration with the Job API redactor; leave disabled |
+| `secret get` | `--job` | current job | Job UUID |
+| `redactor add` | `--format` | `none` | Read a single value from stdin or a file, trimming outer whitespace. Use `json` for values in a JSON object |
+| `redactor add` | `--apply-vars-filter` | `false` | Filter JSON values by variable name and minimum length; excluded values remain unmasked |
 
 ## tool sign
 
-```
-buildkite-agent tool sign [pipeline-file] [options...]
-```
+Sign a pipeline from a file or stdin, or retrieve it through GraphQL. Keep signing keys outside the checkout. Verification runs in the configured agent, not a `tool verify` subcommand.
 
-Signs a pipeline YAML file by annotating steps with signatures. The pipeline can be provided as a file, piped from stdin, or retrieved from the Buildkite GraphQL API.
-
-| Flag | Short | Default | Description |
-|------|-------|---------|-------------|
-| `--jwks-file` | — | — | Path to JWKS private key file for signing |
-| `--jwks-key-id` | — | — | Key ID to use from the JWKS file |
-| `--repo` | — | — | Repository URL (required when signing from a file) |
-| `--signing-aws-kms-key` | — | — | AWS KMS key ID for signing (alternative to JWKS) |
-| `--signing-gcp-kms-key` | — | — | GCP KMS key ID for signing (alternative to JWKS) |
-| `--graphql-token` | — | — | Token for retrieving/updating pipeline via GraphQL API |
-| `--organization-slug` | — | — | Organization slug (required with `--graphql-token`) |
-| `--pipeline-slug` | — | — | Pipeline slug (required with `--graphql-token`) |
-| `--update` | — | `false` | Update the pipeline in Buildkite after signing (requires `--graphql-token`) |
-| `--no-confirm` | — | `false` | Skip confirmation prompt when using `--update` |
-| `--debug-signing` | — | `false` | Enable debug logging for signing (may leak secrets) |
-| `--debug` | — | `false` | Enable debug logging |
-
-> **Note:** There is no `tool verify` command. Signature verification is handled internally by the agent when it receives a job.
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--jwks-file` | `$BUILDKITE_AGENT_JWKS_FILE` | Private signing key set |
+| `--jwks-key-id` | `$BUILDKITE_AGENT_JWKS_KEY_ID` | Select a key from the set |
+| `--repo` | `$BUILDKITE_REPO` | Repository URL for local signing |
+| `--signing-aws-kms-key` | `$BUILDKITE_AGENT_AWS_KMS_KEY` | AWS KMS key instead of JWKS |
+| `--signing-gcp-kms-key` | `$BUILDKITE_AGENT_GCP_KMS_KEY` | GCP KMS key instead of JWKS |
+| `--graphql-token` | `$BUILDKITE_GRAPHQL_TOKEN` | Use the environment variable for GraphQL signing |
+| `--organization-slug` | `$BUILDKITE_ORGANIZATION_SLUG` | Organization for GraphQL lookup |
+| `--pipeline-slug` | `$BUILDKITE_PIPELINE_SLUG` | Pipeline for GraphQL lookup |
+| `--update` | `false` | Update the pipeline in Buildkite after signing |
+| `--no-confirm` | `false` | Skip confirmation for `--update` |
+| `--debug-signing` | `false` | Log signing details; can expose secrets |
 
 ## tool keygen
 
-```
-buildkite-agent tool keygen [options...]
-```
-
-Generates a new JWS key pair (private + public JWKS files) for pipeline signing and verification.
-
-| Flag | Short | Default | Description |
-|------|-------|---------|-------------|
-| `--alg` | — | `EdDSA` | JWS signing algorithm |
-| `--key-id` | — | random | Key ID for the generated pair |
-| `--private-jwks-file` | — | `./<alg>-<key-id>-private.json` | Output path for the private key |
-| `--public-jwks-file` | — | `./<alg>-<key-id>-public.json` | Output path for the public key |
-| `--debug` | — | `false` | Enable debug logging |
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--alg` | v3: `EdDSA`, v4: `ES512` | JWS signing algorithm |
+| `--key-id` | random | Key ID for the generated pair |
+| `--private-jwks-file` | `./<alg>-<key-id>-private.json` | Private key output path |
+| `--public-jwks-file` | `./<alg>-<key-id>-public.json` | Public key output path |

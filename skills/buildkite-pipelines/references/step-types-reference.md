@@ -10,7 +10,7 @@ The primary step type. Runs one or more shell commands on an agent.
 steps:
   - label: ":hammer: Build"
     command: "make build"
-    # OR multiple commands:
+  - label: ":test_tube: Test"
     commands:
       - "npm ci"
       - "npm test"
@@ -117,6 +117,7 @@ Creates a build on another pipeline.
 steps:
   - trigger: "deploy-pipeline"
     label: ":rocket: Trigger deploy"
+    if: build.branch == "main" && build.pull_request.id == null
     build:
       branch: "main"
       commit: "HEAD"
@@ -167,11 +168,12 @@ steps:
 
 ## Input Step
 
-Collects structured input from a user before the build continues. Similar to block but designed for data collection rather than approval gates.
+Collects structured input without an implicit wait. Use `depends_on` on each step that needs the input.
 
 ```yaml
 steps:
   - input: "Deployment Configuration"
+    key: "deployment-config"
     fields:
       - text: "Release tag"
         key: "release-tag"
@@ -185,9 +187,15 @@ steps:
             value: "us-east-1"
           - label: "EU West"
             value: "eu-west-1"
+
+  - label: "Check release"
+    depends_on: "deployment-config"
+    command: |
+      tag=$$(buildkite-agent meta-data get release-tag)
+      git check-ref-format "refs/tags/$$tag"
 ```
 
-Access collected values in subsequent steps with `build.env("release-tag")` in conditionals or via the Buildkite meta-data API.
+Read field values from build meta-data at runtime. `build.env()` cannot read input fields.
 
 ### Input step attributes
 

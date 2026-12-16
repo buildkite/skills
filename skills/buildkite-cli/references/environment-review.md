@@ -19,6 +19,7 @@ Default to the latest 50 builds per pipeline created within the preceding seven 
 Check the installed CLI and existing authentication without updating the CLI, logging in, switching organizations, or changing configuration. A review authorizes reads only: do not cancel/retry jobs, change settings, edit pipeline files, create schedules, run builds or generators, commit, or push. Use GET for REST and query operations for GraphQL. Do not print credentials or environment values returned by reads.
 
 ```bash
+set -o pipefail
 bk --version
 bk api --help
 bk build list --help

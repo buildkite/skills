@@ -9,7 +9,7 @@ The inbound processing toggle requires `read_pipelines` or `write_pipelines`, Fu
 Use `read_notification_services` and `write_notification_services` plus organization administrator access or the **Manage Notification Services** permission.
 
 1. List notification services and match the webhook by stable destination and provider fields.
-1. Show the matched service before mutation.
+1. Fetch the matched service before mutation. Display only non-secret fields: the API returns webhook tokens in full, and destination URLs can contain credentials.
 1. Compare only fields managed by the integration.
 1. Create when absent; update, enable, or disable when present; delete only with explicit destructive intent.
 1. Re-read the service and verify non-secret fields.
@@ -20,12 +20,13 @@ Common generally available service types include webhook, legacy Slack incoming 
 
 ## Handle outbound events
 
-Branch on the `X-Buildkite-Event` header or top-level `event` value. Payload shapes vary by event: do not require every event to contain the same build, job, pipeline, agent, or sender fields.
+Authenticate before dispatch. For [Pipelines webhooks](https://buildkite.com/docs/apis/webhooks/pipelines#webhook-signature), require the configured mode over HTTPS. Reject missing or malformed authentication; never fall back from signature to token mode.
 
 Keep handlers safe:
 
-- Parse the raw request according to the documented content type and selected event.
-- Validate the current authentication fields exactly as specified in the [webhooks documentation](https://buildkite.com/docs/apis/webhooks). Do not invent an HMAC contract or stale field names.
+- Prefer `X-Buildkite-Signature`. Parse `timestamp` and `signature`, reject timestamps outside a short clock tolerance, and compare the hex HMAC-SHA256 in constant time. Use the webhook token as the key and the timestamp text, a literal `.`, and the unmodified request bytes as the message.
+- In token mode, compare `X-Buildkite-Token` with the expected token in constant time.
+- Parse the verified body and route by `event`, not the unsigned `X-Buildkite-Event` header. Validate the fields required for that event.
 - Return success quickly and move slow work to a queue.
 - Make processing idempotent because deliveries can repeat.
 - Query REST or GraphQL by payload IDs when the event omits needed retry or relationship context.

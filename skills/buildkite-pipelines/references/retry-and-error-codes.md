@@ -1,6 +1,6 @@
 # Retry and Error Codes Reference
 
-Comprehensive guide to Buildkite exit codes, retry strategies, and failure handling.
+Check the command, logs and signal before inferring a cause. Retry only when repeating the operation is safe.
 
 ## Exit Code Table
 
@@ -8,19 +8,19 @@ Comprehensive guide to Buildkite exit codes, retry strategies, and failure handl
 |-----------|---------|-----------|----------------|
 | `0` | Success | — | No action needed |
 | `1` | General error (test failure, script error) | Usually no | Fix the code; don't auto-retry genuine failures |
-| `-1` | Agent lost connection | Yes | Agent crashed, network drop, or OOM kill. Always retry. |
+| `-1` | Agent lost connection | Sometimes | Check whether the job already made external changes. |
 | `2` | Misuse of shell command | No | Fix the script syntax |
 | `125` | Docker daemon error | Sometimes | Docker pull failed or daemon unavailable. Retry once. |
 | `126` | Command not executable | No | Fix file permissions: `chmod +x script.sh` |
 | `127` | Command not found | No | Install missing binary or fix PATH |
-| `128` | Invalid exit argument | No | Script called `exit` with invalid value |
-| `137` | SIGKILL (OOM) | Sometimes | Container hit memory limit. Increase memory or optimize. |
-| `143` | SIGTERM | Yes | Spot instance termination, agent shutdown. Always retry. |
-| `255` | SSH failure or timeout | Yes | Network timeout, SSH connection lost. Retry with limit. |
+| `128` | Often a fatal Git error | Depends | Read the command error. Bash returns 2 for a nonnumeric exit argument. |
+| `137` | Possible SIGKILL | Sometimes | Check for an OOM kill before increasing memory. |
+| `143` | Possible SIGTERM | Sometimes | Distinguish agent shutdown from intentional cancellation. |
+| `255` | Possible SSH error | Sometimes | Check for authentication errors before retrying. |
 
 ## Retry Strategy Recommendations
 
-### Infrastructure failures (always retry)
+### Infrastructure failures on repeatable steps
 
 ```yaml
 retry:
@@ -33,7 +33,7 @@ retry:
       limit: 2
 ```
 
-### Network-sensitive steps (retry with backoff)
+### Network-sensitive steps (bounded retries)
 
 For steps that fetch external dependencies (npm install, docker pull, apt-get):
 
@@ -44,7 +44,7 @@ retry:
       limit: 2
     - exit_status: 125   # Docker daemon
       limit: 1
-    - exit_status: "*"   # Catch network errors (ECONNRESET, ETIMEDOUT)
+    - exit_status: "*"   # Includes permanent failures too
       limit: 1
 ```
 
@@ -109,7 +109,7 @@ Do not use `exit_status: "*"` for test steps — it masks real test failures and
 | `2` | Retry twice (3 total attempts) |
 | `10` | Maximum allowed value |
 
-Keep limits low. High retry counts on genuine failures waste agent time and delay feedback. Recommended: `limit: 2` for infrastructure, `limit: 1` for everything else.
+Keep limits low. Each rule has its own counter. Do not retry genuine test failures or operations with unknown side effects.
 
 ## Combining Retry Rules
 

@@ -9,12 +9,13 @@
 #   - Slack notifications on failure
 #
 # Place this file at .buildkite/pipeline.yml in the repository root.
+# Configure Jest to write JUnit files to tmp/junit-*.xml and set the Test Engine suite token.
 
 notify:
   - slack:
       channels:
         - "#ci-alerts"
-      message: "Build {{build.number}} failed on {{build.branch}}"
+      message: "Build ${BUILDKITE_BUILD_NUMBER} failed on ${BUILDKITE_BRANCH}"
     if: build.state == "failed"
 
 steps:
@@ -22,12 +23,13 @@ steps:
   - label: ":hammer: Build"
     key: "build"
     command: |
-      npm ci
+      npm ci --cache .npm
       npm run build
     plugins:
       - cache#v1.8.1:
-          paths:
-            - "node_modules/"
+          path: .npm/_cacache
+          restore: file
+          save: file
           manifest: "package-lock.json"
     artifact_paths:
       - "dist/**/*"
@@ -43,14 +45,16 @@ steps:
     depends_on: "build"
     command: |
       buildkite-agent artifact download "dist/*" .
-      npm test -- --shard=$((BUILDKITE_PARALLEL_JOB + 1))/$BUILDKITE_PARALLEL_JOB_COUNT
+      npm ci --cache .npm
+      npm test -- --shard=$$((BUILDKITE_PARALLEL_JOB + 1))/$$BUILDKITE_PARALLEL_JOB_COUNT \
+        --coverage --coverageReporters=html --coverageDirectory="coverage/$$BUILDKITE_PARALLEL_JOB"
     parallelism: 4
     plugins:
       - cache#v1.8.1:
-          paths:
-            - "node_modules/"
+          path: .npm/_cacache
+          restore: file
           manifest: "package-lock.json"
-      - test-collector#v2.0.0:
+      - test-collector#v1.12.0:
           files: "tmp/junit-*.xml"
           format: "junit"
     artifact_paths:
@@ -64,11 +68,11 @@ steps:
 
   - label: ":eslint: Lint"
     depends_on: "build"
-    command: "npm run lint"
+    command: "npm ci --cache .npm && npm run lint"
     plugins:
       - cache#v1.8.1:
-          paths:
-            - "node_modules/"
+          path: .npm/_cacache
+          restore: file
           manifest: "package-lock.json"
     soft_fail: true
 
@@ -77,22 +81,22 @@ steps:
   # Stage 3: Annotate results
   - label: ":memo: Annotate"
     command: |
-      buildkite-agent artifact download "coverage/**/*" .
-      buildkite-agent annotate --style "success" --context "coverage" \
-        "Coverage report: <a href=\"artifact://coverage/index.html\">view</a>"
+      buildkite-agent artifact download "coverage/*/index.html" .
+      for report in coverage/*/index.html; do
+        printf -- '- [%s](artifact://%s)\n' "$$report" "$$report"
+      done | buildkite-agent annotate --style "info" --context "coverage"
 
   # Stage 4: Deploy gate + deploy
   - block: ":shipit: Deploy to production?"
-    branches: "main"
+    if: build.branch == "main" && build.pull_request.id == null
 
   - label: ":rocket: Deploy"
     command: |
       buildkite-agent artifact download "dist/*" .
       scripts/deploy.sh
-    branches: "main"
+    if: build.branch == "main" && build.pull_request.id == null
     concurrency: 1
     concurrency_group: "deploy/production"
-    concurrency_method: "eager"
     retry:
       automatic: false
       manual:
