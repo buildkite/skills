@@ -35,13 +35,17 @@ One group per service is the default monorepo pattern:
 #!/bin/bash
 set -euo pipefail
 
-CHANGED_FILES=$(git diff --name-only --merge-base origin/main)
-
-echo "steps:"
-
+base=origin/main
+if [[ "$BUILDKITE_BRANCH" == main ]]; then base=HEAD~1; fi
+found=false
 for service_dir in services/*/; do
-  service=$(basename "$service_dir")
-  if echo "$CHANGED_FILES" | grep -q "^services/${service}/"; then
+  [[ -d "$service_dir" ]] || continue
+  service=${service_dir%/}
+  service=${service##*/}
+  [[ "$service" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || exit 1
+  changed=$(git diff --name-only "$base...HEAD" -- "$service_dir")
+  if [[ -n "$changed" ]]; then
+    if ! $found; then echo 'steps:'; found=true; fi
     cat <<YAML
   - group: ":package: ${service}"
     key: "group-${service}"
@@ -56,6 +60,7 @@ for service_dir in services/*/; do
 YAML
   fi
 done
+if ! $found; then echo 'steps: []'; fi
 ```
 
 Each changed service gets its own collapsible group. Within each group, the test step waits for the build step via `depends_on`. The groups themselves run in parallel because no dependency is declared between them.
@@ -78,6 +83,7 @@ steps:
 
   - group: ":rocket: Deploy"
     key: "deploy"
+    if: build.branch == "main" && build.pull_request.id == null
     depends_on: "tests"
     steps:
       - label: "Deploy to staging"
@@ -164,6 +170,7 @@ Set concurrency on each command step inside the group instead:
 ```yaml
 - group: ":rocket: Deploy"
   key: "deploy"
+  if: build.branch == "main" && build.pull_request.id == null
   steps:
     - label: "Deploy auth"
       command: "make deploy-auth"
@@ -208,6 +215,7 @@ steps:
         command: "make test-api-integration"
 
   - group: ":rocket: Deploy"
+    if: build.branch == "main" && build.pull_request.id == null
     depends_on:
       - "backend-auth"
       - "backend-api"
@@ -242,6 +250,7 @@ steps:
         command: "make lint"       # 1 job
 
   - group: ":rocket: Deploy"       # 1 job
+    if: build.branch == "main" && build.pull_request.id == null
     depends_on: "tests"
     steps:
       - label: "Deploy"
@@ -252,9 +261,9 @@ Exceeding the per-upload limit returns `The number of jobs in this upload exceed
 
 ### Three levers for reducing job count
 
-1. **Trigger steps to fan out.** Generate trigger steps that start separate builds per service instead of uploading all jobs into a single build. Each triggered build gets its own job limits. A monorepo with 20 services × 30 steps = 600 jobs in one build (rejected) becomes 20 trigger steps in the parent and 30 steps each in 20 child builds.
-2. **Test Engine instead of high `parallelism`.** A step with `parallelism: 10` counts as 10 jobs. Timing-based test splitting distributes tests evenly, so 4 well-balanced shards often replace 10 evenly-split ones. See the **buildkite-test-engine** skill.
-3. **Cap retries explicitly.** `automatic_retry` defaults to `limit: 2`. Across many steps during an outage, these retries multiply and contribute to the per-build limit.
+1. **Trigger steps to fan out.** A single upload of 600 jobs exceeds the default upload limit. Split it across uploads or trigger separate builds per service.
+2. **Balance test jobs by duration.** A step with `parallelism: 10` counts as 10 jobs. See [test splitting with bktest](https://buildkite.com/docs/pipelines/speed-up-builds-with-bktest.md).
+3. **Cap retries explicitly.** `retry.automatic` defaults to `limit: 2` when enabled. Each retry counts toward the build limit.
 
 ## No per-group collapse, no fast-cancel
 

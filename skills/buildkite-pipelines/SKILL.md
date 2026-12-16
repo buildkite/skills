@@ -23,14 +23,14 @@ Create `.buildkite/pipeline.yml` in the repository root:
 ```yaml
 steps:
   - label: ":hammer: Tests"
-    command: "npm test"
+    command: "npm ci && npm test"
     artifact_paths: "coverage/**/*"
 
   - wait
 
   - label: ":rocket: Deploy"
     command: "scripts/deploy.sh"
-    branches: "main"
+    if: build.branch == "main" && build.pull_request.id == null
 ```
 
 Set the pipeline's initial command in Buildkite to upload this file:
@@ -57,7 +57,7 @@ Buildkite looks for `.buildkite/pipeline.yml` by default. Override the path with
 | **block** | Pause for manual approval | `- block: ":shipit: Release"` |
 | **trigger** | Start a build on another pipeline | `- trigger: "deploy-pipeline"` |
 | **group** | Visually group steps (collapsible) | `- group: "Tests"` with nested `steps:` |
-| **input** | Collect user input before continuing | `- input: "Release version"` with `fields:` |
+| **input** | Collect input without an implicit wait | `- input: "Release version"` with `fields:` |
 
 For detailed attributes and advanced examples of each step type, see `references/step-types-reference.md`.
 
@@ -68,11 +68,12 @@ Caching dependencies is the single highest-impact optimization. Use the cache pl
 ```yaml
 steps:
   - label: ":nodejs: Test"
-    command: "npm ci && npm test"
+    command: "npm ci --cache .npm && npm test"
     plugins:
       - cache#v1.8.1:
-          paths:
-            - "node_modules/"
+          path: .npm/_cacache
+          restore: file
+          save: file
           manifest: "package-lock.json"
 ```
 
@@ -83,11 +84,10 @@ The cache key derives from the manifest file hash. When `package-lock.json` chan
 ```yaml
 steps:
   - label: ":nodejs: Test"
-    command: "npm ci && npm test"
+    command: "npm ci --cache .npm && npm test"
     cache:
       paths:
-        - "node_modules/"
-      key: "v1-deps-{{ checksum 'package-lock.json' }}"
+        - ".npm/_cacache"
 ```
 
 > For hosted agent setup and instance shapes, see the [Buildkite hosted agents documentation](https://buildkite.com/docs/agent/buildkite-hosted).
@@ -103,12 +103,12 @@ steps:
     cancel_on_build_failing: true
 ```
 
-Use `soft_fail` for steps that should not block the build (security scans, linting, coverage):
+Use `soft_fail` only for optional checks. Keep required security scans blocking:
 
 ```yaml
 steps:
-  - label: ":shield: Security Scan"
-    command: "scripts/security-scan.sh"
+  - label: "Optional lint"
+    command: "scripts/lint.sh"
     soft_fail:
       - exit_status: 1
 ```
@@ -130,7 +130,7 @@ steps:
 
 This creates 10 parallel jobs. Each receives `BUILDKITE_PARALLEL_JOB` (0-9) and `BUILDKITE_PARALLEL_JOB_COUNT` (10) as environment variables for splitting work.
 
-> For intelligent test splitting based on timing data, see the **buildkite-test-engine** skill.
+See [test splitting with bktest](https://buildkite.com/docs/pipelines/speed-up-builds-with-bktest.md) to balance jobs by duration.
 
 ### Explicit dependencies
 
@@ -161,9 +161,8 @@ Surface build results directly on the build page using `buildkite-agent annotate
 steps:
   - label: ":test_tube: Tests"
     command: |
-      set -o pipefail
-      if ! make test 2>&1 | tee test-output.txt; then
-        buildkite-agent annotate --style "error" --context "test-failures" < test-output.txt
+      if ! make test; then
+        buildkite-agent annotate "Tests failed. See the job log." --style "error" --context "test-results"
         exit 1
       fi
       buildkite-agent annotate "All tests passed :white_check_mark:" --style "success" --context "test-results"
@@ -171,8 +170,8 @@ steps:
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--style` | `default` | Visual style: `default`, `info`, `warning`, `error`, `success` |
-| `--context` | random | Unique ID — reusing a context replaces the annotation |
+| `--style` | unset | Visual style: `info`, `warning`, `error`, `success` |
+| `--context` | default | Reuse a context to replace the annotation |
 | `--append` | `false` | Append to existing annotation with same context |
 
 Link to uploaded artifacts in annotations:
@@ -226,6 +225,7 @@ Generate pipeline steps at runtime based on repository state. Upload generated Y
 steps:
   - label: ":pipeline: Generate"
     command: |
+      set -o pipefail
       .buildkite/generate-pipeline.sh | buildkite-agent pipeline upload
 ```
 
@@ -246,7 +246,7 @@ Pipelines exist on a spectrum. Pick the simplest option that does the job:
 | Monorepo with transitive dependencies between services | Dynamic (custom dep graph) |
 | Recover from infra failures (OOM → bigger agent) | Dynamic (`pre-exit` hook) |
 | Steps depend on output from previous steps (multi-stage) | Dynamic, often `--replace` or chained uploads |
-| Cleanup / teardown step that must run regardless of earlier failures | Dynamic (`pre-exit` uploads a finalizer) |
+| Cleanup after a failed dependency | Static (`depends_on` with `allow_dependency_failure: true`) |
 | Fallback step only when the primary step fails | Dynamic (`pre-exit` checking exit status) |
 | Pipeline YAML has outgrown what the team can maintain | Dynamic (SDK in Python / TS / Go / Ruby) |
 
@@ -262,20 +262,22 @@ If only data needs to move, metadata or artifacts is simpler and safer. See the 
 
 ### Bootstrap script
 
-**Always start generator scripts with `set -euo pipefail`.** Without `pipefail`, a failing `pipeline upload` returns the exit code of the last piped command, the build step reports success, and no generated steps appear — the most common dynamic pipeline failure mode.
+Set `pipefail` in the Bash shell that pipes the generator into `pipeline upload`. Otherwise a successful upload can hide a failed generator. Shell options inside the generator do not affect its caller.
 
 Example generator that runs tests only for changed services:
 
 ```bash
 #!/bin/bash
 set -euo pipefail
-CHANGED=$(git diff --name-only HEAD~1)
-cat <<YAML
-steps:
-YAML
+found=false
 for dir in services/*/; do
-  svc=$(basename "$dir")
-  if echo "$CHANGED" | grep -q "^services/$svc/"; then
+  [[ -d "$dir" ]] || continue
+  svc=${dir%/}
+  svc=${svc##*/}
+  [[ "$svc" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || exit 1
+  changed=$(git diff --name-only HEAD~1 HEAD -- "$dir")
+  if [[ -n "$changed" ]]; then
+    if ! $found; then echo 'steps:'; found=true; fi
     cat <<YAML
   - label: ":test_tube: $svc"
     command: "cd services/$svc && make test"
@@ -283,11 +285,12 @@ for dir in services/*/; do
 YAML
   fi
 done
+if ! $found; then echo 'steps: []'; fi
 ```
 
-Set `key:` on every generated step. It enables `depends_on`, makes retries idempotent (`DuplicateKeyError` blocks silent duplication if the upload step re-runs), and gives stable identifiers across builds. Validate locally with `buildkite-agent pipeline upload --dry-run` before pushing.
+Set `key:` on generated steps for `depends_on`. Duplicate keys cause an upload error on retry. For multi-commit changes, replace `HEAD~1` with the intended base commit. For local validation, see `references/dynamic-pipeline-troubleshooting.md`.
 
-Keep uploads under **500 steps per call** and **4,000 jobs per build** (platform defaults, raisable via support). For larger monorepos, use trigger steps to fan out across separate builds.
+Count jobs after parallelism and matrix expansion. The default limits are **500 jobs per upload** and **4,000 jobs per build**. For larger monorepos, use trigger steps to fan out across separate builds.
 
 For type-checked, unit-testable generators, the [Buildkite SDK](https://github.com/buildkite/buildkite-sdk) supports JavaScript/TypeScript, Python, Go, and Ruby. Wrap related steps in group steps once a generator produces more than ~10 steps — adding any group enables DAG mode for the build, and `concurrency` attributes are rejected on groups (see `references/group-steps.md`).
 
@@ -303,7 +306,7 @@ Use `if` to conditionally run steps based on build state:
 steps:
   - label: ":rocket: Deploy"
     command: "scripts/deploy.sh"
-    if: build.branch == "main" && build.message !~ /\[skip deploy\]/
+    if: build.branch == "main" && build.pull_request.id == null && build.message !~ /\[skip deploy\]/
 ```
 
 For the full list of condition expressions, see [Conditionals](https://buildkite.com/docs/pipelines/configure/conditionals.md).
@@ -317,7 +320,7 @@ Skip steps when relevant files haven't changed. Only applied by the Buildkite ag
 ```yaml
 steps:
   - label: ":nodejs: Frontend tests"
-    command: "npm test"
+    command: "npm ci && npm test"
     if_changed:
       - "src/frontend/**"
       - "package.json"
@@ -334,10 +337,12 @@ Step-level `if` does **not** prevent plugins from executing. Wrap steps in a `gr
 ```yaml
 steps:
   - group: ":docker: Build"
-    if: build.env("DOCKER_PASSWORD") != null
+    if: build.branch == "main" && build.pull_request.id == null
     steps:
       - label: "Build image"
         command: "docker build -t myapp ."
+        secrets:
+          - DOCKER_PASSWORD
         plugins:
           - docker-login#v2.1.0:
               username: myuser
@@ -350,20 +355,23 @@ Run the same step across multiple configurations:
 
 ```yaml
 steps:
-  - label: "Test {{matrix.ruby}} on {{matrix.os}}"
-    command: "bundle exec rake test"
+  - label: "Test {{matrix.ruby}} on {{matrix.variant}}"
+    command: "bundle install && bundle exec rake test"
+    plugins:
+      - docker#v5.12.0:
+          image: "ruby:{{matrix.ruby}}-{{matrix.variant}}"
     matrix:
       setup:
         ruby:
           - "3.2"
           - "3.3"
-        os:
-          - "ubuntu"
+        variant:
+          - "slim"
           - "alpine"
       adjustments:
         - with:
             ruby: "3.2"
-            os: "alpine"
+            variant: "alpine"
           skip: true  # Known incompatible
 ```
 
@@ -386,7 +394,7 @@ plugins:
 | `docker#v5.12.0` | Run steps inside a Docker container |
 | `docker-compose#v5.5.0` | Build and run with Docker Compose |
 | `artifacts#v1.9.4` | Download artifacts between steps |
-| `test-collector#v2.0.0` | Upload test results to Test Engine |
+| `test-collector#v1.12.0` | Upload test results to Test Engine |
 
 Always pin plugin versions (e.g., `docker#v5.12.0` not `docker#v5`). Unpinned versions can break builds when plugins release new major versions.
 
@@ -432,18 +440,19 @@ steps:
 
 ## Concurrency
 
-Limit parallel execution of steps sharing a resource. Always pair `concurrency` with `concurrency_group` — without a group name, the limit is silently ignored.
+Limit parallel execution of steps sharing a resource. A positive `concurrency` limit requires a nonempty `concurrency_group` in this syntax.
 
 ```yaml
 steps:
   - label: ":rocket: Deploy"
     command: "scripts/deploy.sh"
+    if: build.branch == "main" && build.pull_request.id == null
     concurrency: 1
     concurrency_group: "deploy/production"
-    concurrency_method: "eager"
+    concurrency_method: "ordered"
 ```
 
-Use `concurrency_method: "eager"` (next available) for independent jobs like deploys. Use the default `"ordered"` (FIFO) when execution order matters. Set `priority` (default `0`, higher = first) to control which queued jobs run next.
+Use `eager` only for independent jobs. Keep the default `ordered` for deployments to the same target so an older build cannot overtake a newer one.
 
 For full concurrency configuration options, see [Controlling Concurrency](https://buildkite.com/docs/pipelines/configure/workflows/controlling-concurrency.md).
 
@@ -455,10 +464,10 @@ For full concurrency configuration options, see [Controlling Concurrency](https:
 |---------|-------------|-----|
 | Missing `wait` between dependent steps | Steps run in parallel, second step fails because first hasn't finished | Add `- wait` or use `depends_on:` |
 | Using only `wait` steps for all dependencies | Valid but non-idiomatic; `wait` blocks ALL prior steps, making it impossible to run independent steps in parallel | Give named steps a `key:` and use `depends_on: "key"` to express fine-grained dependencies; reserve `wait` for unconditional barriers |
-| No `plugins:` in pipeline for package install steps | Dependencies reinstalled from scratch on every build, slowing builds and inflating costs | Add `cache` plugin (or the built-in `cache:` key for hosted agents) to cache `node_modules/`, `.gradle/`, etc. See the Caching section above |
+| Caching `node_modules` with `npm ci` | `npm ci` removes the restored directory | Cache npm downloads instead. See Caching above |
 | Using step-level `if` to skip plugins | Plugins still execute (they run before `if` is evaluated) | Wrap in a `group` with the `if` condition |
 | Not pinning plugin versions | Builds break when plugin releases breaking change | Always use full semver: `plugin#v1.2.3` |
-| Forgetting `concurrency_group` with `concurrency` | `concurrency` is ignored without a group name | Always pair `concurrency` with `concurrency_group` |
+| Omitting the group for a positive concurrency limit | The step lacks a required group name | Set `concurrency_group` when using an integer limit |
 | `artifact_paths` glob doesn't match output | Artifacts silently not uploaded, downstream steps fail | Test glob pattern locally; use `**/*` for nested directories |
 | Hardcoding parallel job split logic | Uneven test distribution, one slow job blocks the build | Use `parallelism: N` with timing-based splitting via Test Engine |
 | Inline secrets in pipeline YAML | Secrets visible in build logs and Buildkite UI | Use cluster secrets or agent environment hooks |

@@ -26,7 +26,7 @@ Failure modes specific to pipelines that generate steps at runtime via `buildkit
 
 Most production failures fall into a small set of patterns. Work down this list before deeper investigation:
 
-1. **Build green, no generated steps appear** — generator script missing `set -euo pipefail`. The upload failed; bash reported the script's exit code, not the upload's. Fix: add `set -euo pipefail`.
+1. **Build green, generated steps missing** — a successful upload can hide a generator failure. Set `pipefail` in the calling shell.
 2. **`The number of jobs in this upload exceeds your organization limit of 500`** — split the output into multiple smaller uploads, or use trigger steps to fan across separate builds. Account for `parallelism` (multiplies jobs).
 3. **`pipeline parsing of "(stdin)" failed: <error>`** — invalid YAML. Run with `--dry-run` locally; capture the generator output to a file and run it through a YAML linter.
 4. **Generated steps in unexpected order** — `pipeline upload` inserts immediately after the calling step. Multiple uploads from the same step appear in reverse upload order. Use `depends_on` for explicit ordering.
@@ -34,7 +34,7 @@ Most production failures fall into a small set of patterns. Work down this list 
 6. **Duplicate steps after retry of the upload step** — the generator re-ran. Set `key:` on every step (uploads with duplicate keys fail loudly with `DuplicateKeyError`) or use `--replace` if the step is responsible for the entire downstream pipeline.
 7. **Concurrency limits not working** — concurrency group name was interpolated at upload time and resolved to something unexpected. Emit literal strings from the generator.
 8. **Notifications not firing on generated steps** — step-level notifications are not inherited from the initial pipeline. Add `notify:` to the generated step itself.
-9. **Build hits 4,000 jobs-per-build limit** — `(steps × parallelism) + (retries × steps)`. Split with trigger steps or reduce `parallelism` using Test Engine's timing-based test splitting.
+9. **Build hits 4,000 jobs-per-build limit** — count retries for each parallel job. Split with trigger steps or reduce `parallelism`.
 
 Each item below expands one of the above with root cause, fix, and debugging guidance.
 
@@ -42,7 +42,7 @@ Each item below expands one of the above with root cause, fix, and debugging gui
 
 | Mistake | What happens | Fix |
 |---------|-------------|-----|
-| Generator script missing `set -euo pipefail` | Upload fails but build step reports success; no steps appear | Start every generator script with `set -euo pipefail` |
+| Caller omits `pipefail` | A successful upload hides a generator failure | Set `pipefail` in the shell that runs the pipe |
 | Relying on upload order for step ordering | Multiple uploads from one step appear in reverse order; generated steps surface in unexpected positions | Declare execution order with `depends_on` between step keys |
 | Referencing `$VAR` for a step's own `env:` value | Variable is empty when step runs — interpolation happens at upload time | Escape with `$$VAR` to defer evaluation to step runtime |
 | Retrying the upload step without `key:` | Steps upload twice; build runs every step in duplicate | Set `key:` on every generated step — `DuplicateKeyError` then blocks re-upload |
@@ -55,9 +55,7 @@ Each item below expands one of the above with root cause, fix, and debugging gui
 
 **Symptom.** The generator step completes green. No generated steps appear in the build.
 
-**Why.** The generator script does not set `set -euo pipefail`. When `pipeline upload` fails (rejected YAML, quota exceeded, network error, processing timeout), bash without `pipefail` reports the exit code of the **last** command in a pipe. So `script | pipeline upload` returns the script's exit code (often 0) and the build step succeeds.
-
-The agent is not silent: the Buildkite API returns HTTP 422 (rejected), 500 (failed), or 529 (timeout/retry) on upload failures. Internally, uploads move through PENDING → PROCESSING → APPLIED (or REJECTED / FAILED). The failure is silent only because the script swallowed it.
+**Why.** By default, Bash returns the status of the last command in `script | buildkite-agent pipeline upload`. A successful upload of partial output hides an earlier failure. Setting `pipefail` inside `script` cannot change the caller's behaviour.
 
 **Fix.**
 
@@ -68,7 +66,7 @@ set -euo pipefail
 .buildkite/generate-pipeline.sh | buildkite-agent pipeline upload
 ```
 
-`-e` exits on any non-zero return. `pipefail` makes a failure anywhere in a pipe (not just the last command) fail the whole pipe. Together they ensure the build step fails when the upload fails.
+`pipefail` reports a failure on either side. To prevent partial uploads, finish generation in a file before starting the upload.
 
 ## Debugging strategies
 
@@ -76,26 +74,29 @@ Static pipelines live in the repo and are easy to read. Dynamic pipelines only e
 
 ### Local validation with --dry-run
 
-Parses and interpolates the YAML, prints the result, does not upload:
+Agent v4.22 requires a token even for `--dry-run`. Use a placeholder locally. The agent prints the interpolated pipeline without uploading it. Keep secrets out of the environment.
 
 ```bash
-.buildkite/generate-pipeline.sh | buildkite-agent pipeline upload --dry-run
+set -o pipefail
+.buildkite/generate-pipeline.sh | BUILDKITE_AGENT_ACCESS_TOKEN=local-dry-run buildkite-agent pipeline upload --dry-run
 ```
 
 Invalid YAML exits with `buildkite-agent: fatal: pipeline parsing of "(stdin)" failed: <error>`. The error does not always pinpoint the line — for complex generators, redirect the output to a file and run a YAML linter against it, or use `bk pipeline validate` (see the **buildkite-cli** skill).
 
 ### Production validation with artifact capture
 
-Save the generated YAML as a build artifact every build, validate it, then upload:
+Only publish generated YAML as an artifact if it contains no secrets. Log redaction does not protect artifacts.
 
 ```bash
 #!/bin/bash
 set -euo pipefail
 
-.buildkite/generate-pipeline.sh > /tmp/generated-pipeline.yml
-buildkite-agent pipeline upload --dry-run < /tmp/generated-pipeline.yml > /dev/null
-buildkite-agent artifact upload /tmp/generated-pipeline.yml
-buildkite-agent pipeline upload /tmp/generated-pipeline.yml
+dir=$(mktemp -d)
+trap 'rm -rf "$dir"' EXIT
+.buildkite/generate-pipeline.sh > "$dir/generated-pipeline.yml"
+buildkite-agent pipeline upload --dry-run < "$dir/generated-pipeline.yml" > /dev/null
+(cd "$dir" && buildkite-agent artifact upload generated-pipeline.yml)
+buildkite-agent pipeline upload < "$dir/generated-pipeline.yml"
 ```
 
 `set -e` ensures the build fails if `--dry-run` rejects the YAML. The artifact persists on the build page for later inspection via `buildkite-agent artifact download`.
@@ -105,6 +106,7 @@ buildkite-agent pipeline upload /tmp/generated-pipeline.yml
 Record what the generator decided as a build annotation and metadata so later debugging does not require re-running the generator:
 
 ```bash
+CHANGED=${CHANGED:-none}
 buildkite-agent meta-data set "generated-services" "$CHANGED"
 buildkite-agent annotate "Generated steps for: ${CHANGED}" \
   --style "info" --context "generator"
@@ -141,10 +143,10 @@ Useful details for a quota-increase request include the workload shape: generate
 Three things people miss:
 
 1. **Parallelism multiplies.** `parallelism: 10` = 10 jobs.
-2. **Retries count.** Each retry attempt is a separate job. `automatic_retry` with `limit: 2` produces up to 3 jobs per step (original + 2 retries).
+2. **Retries count.** `retry.automatic` with `limit: 2` permits three attempts per parallel job.
 3. **Retrying the upload step re-uploads.** If the bootstrap step retries and is not using `--replace` or step keys, it uploads everything again, doubling the job count.
 
-**The math.** `(steps × parallelism) + (steps × max_retries)`. Close to 4,000 means fan out with trigger steps or reduce `parallelism` using Test Engine timing-based test splitting (see the **buildkite-test-engine** skill).
+**The math.** For identical command steps, budget `steps × parallelism × (1 + max_retries)` jobs. Add other jobs separately.
 
 ## Upload performance at scale
 
@@ -166,6 +168,7 @@ steps:
     key: "test-${service}"
   - label: ":rocket: Deploy ${service}"
     command: "make deploy -C services/${service}"
+    if: build.branch == "main" && build.pull_request.id == null
     depends_on: "test-${service}"
 YAML
 done
@@ -206,12 +209,12 @@ The most common case: a step's own `env:` block does not take effect until the s
 
 ```yaml
 # Wrong: $DEPLOY_TARGET is empty at upload time
-- command: "deploy.sh $DEPLOY_TARGET"
+- command: 'echo "$DEPLOY_TARGET"'
   env:
     DEPLOY_TARGET: "production"
 
 # Right: $$ defers evaluation to step runtime
-- command: "deploy.sh $$DEPLOY_TARGET"
+- command: 'echo "$$DEPLOY_TARGET"'
   env:
     DEPLOY_TARGET: "production"
 ```
@@ -221,14 +224,12 @@ The most common case: a step's own `env:` block does not take effect until the s
 **Other interpolation patterns worth knowing:**
 
 ```yaml
-# Required variable: upload fails if MY_VAR is unset
-command: "deploy.sh ${MY_VAR?}"
-
-# Default value at upload time
-command: "deploy.sh ${MY_VAR:-staging}"
-
-# Substring extraction (characters 0-7)
-label: "Commit ${BUILDKITE_COMMIT:0:7}"
+steps:
+  - label: "Commit ${BUILDKITE_COMMIT:0:7}"
+    command: 'printf "%s\n" "$$TARGET" "$$REGION"'
+    env:
+      TARGET: "${MY_VAR?}"          # Required at upload
+      REGION: "${REGION_NAME:-us-east-1}"
 ```
 
 To skip interpolation entirely on an upload:
@@ -261,21 +262,32 @@ Useful when the generated YAML already contains the literal values needed, or wh
 
 ```python
 # Python generator
+import json
+import re
+changed_services = ["api", "web"]
+steps = []
 for service in changed_services:
-    pipeline.add_step({
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", service):
+        raise ValueError("Invalid service name")
+    steps.append({
         "label": f"Deploy {service}",
-        "command": f"deploy.sh {service}",
+        "command": f"./deploy.sh {service}",
+        "if": 'build.branch == "main" && build.pull_request.id == null',
         "concurrency": 1,
         "concurrency_group": f"deploy/{service}/production",  # literal
     })
+print(json.dumps({"steps": steps}))
 ```
 
 ```bash
-# Bash generator
-for service in $CHANGED_SERVICES; do
+# Bash generator (one service per array element)
+changed_services=(api web)
+for service in "${changed_services[@]}"; do
+  [[ "$service" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || exit 1
   cat <<YAML
 - label: "Deploy ${service}"
-  command: "deploy.sh ${service}"
+  command: "./deploy.sh ${service}"
+  if: build.branch == "main" && build.pull_request.id == null
   concurrency: 1
   concurrency_group: "deploy/${service}/production"
 YAML
@@ -300,6 +312,7 @@ done
 ```yaml
 - label: ":rocket: Deploy to production"
   command: "make deploy"
+  if: build.branch == "main" && build.pull_request.id == null
   notify:
     - slack:
         channels: ["#deploys"]
@@ -316,7 +329,7 @@ done
 
 **Symptom.** A step needs "run when on main OR when these files changed" and a single step cannot express it.
 
-**Why.** `if` is evaluated at upload time before checkout. `if_changed` is evaluated during upload after the agent reads the diff. They combine with AND logic (both must be true) but not OR.
+**Why.** The agent applies `if_changed` to the diff at upload. Buildkite evaluates `if` when it processes the steps. Both conditions must pass.
 
 **Fix.** A small generator script that evaluates both conditions:
 
@@ -325,17 +338,14 @@ done
 set -euo pipefail
 
 BRANCH="$BUILDKITE_BRANCH"
-CHANGED_FILES=$(git diff --name-only origin/main...HEAD)
-DEPLOY_FILES_CHANGED=$(echo "$CHANGED_FILES" | grep -c '^deploy/' || true)
+DEPLOY_FILES_CHANGED=$(git diff --name-only origin/main...HEAD -- deploy/)
 
-if [[ "$BRANCH" == "main" ]] || [[ "$DEPLOY_FILES_CHANGED" -gt 0 ]]; then
+if [[ "$BRANCH" == "main" || -n "$DEPLOY_FILES_CHANGED" ]]; then
   cat <<YAML | buildkite-agent pipeline upload
 steps:
-  - label: ":rocket: Deploy"
-    command: "make deploy"
-    key: "deploy"
-    agents:
-      queue: "deploy"
+  - label: "Validate deployment configuration"
+    command: "make validate-deploy"
+    key: "validate-deploy"
 YAML
 fi
 ```
@@ -354,18 +364,18 @@ This consumes an agent slot to evaluate the condition but gives full control ove
 
 **Symptom.** During an infrastructure issue (spot preemption, network outage, dependent service down), many jobs fail at once and all retry simultaneously, multiplying load on an already-broken fleet.
 
-**Why.** `automatic_retry` defaults to `limit: 2` when no limit is set. 200 steps × 2 retries = 400 retry jobs hitting the fleet during the outage.
+**Why.** `retry.automatic` defaults to `limit: 2` when enabled without a limit. 200 jobs × 2 retries = 400 extra jobs during the outage.
 
 **Fix.**
 
-- **Set explicit `limit`** on every `automatic_retry` rule.
+- **Set explicit `limit`** on every `retry.automatic` rule.
 - **Target specific exit codes**, not `exit_status: "*"` with high limits:
   - `-1` agent lost (spot termination, network)
   - `137` OOM kill (SIGKILL)
   - `143` SIGTERM
   - `255` timeout / SSH failure
 - **Use a different queue for retries** on infra failures instead of retrying on the same broken fleet. See `references/dynamic-pipeline-patterns.md` for the `pre-exit` hook pattern.
-- **Watch the per-build retry budget**: `(steps × max_retries)` counts toward the 4,000 jobs-per-build limit.
+- **Count retries per job** toward the 4,000 jobs-per-build limit.
 
 ## Security
 
@@ -373,48 +383,25 @@ Any running job can call `pipeline upload`. If a forked PR modifies `.buildkite/
 
 **Disable fork builds for sensitive pipelines.** Buildkite repository setting. The safest option when the pipeline has access to production secrets.
 
-**For pipelines that need to accept fork PRs, gate them behind a manual approval.** Either with a static `if`:
+**Run fork PRs in a separate pipeline with isolated agents and no access to secrets or deployments.** Put the approval in trusted pipeline settings before checkout. A fork can change repository hooks and generators before a repository-defined gate runs.
 
 ```yaml
-- block: ":lock: Approve fork build"
-  if: build.pull_request_repo != "" && build.pull_request_repo != build.repository
-  prompt: "This build is from a fork. Review the code before allowing it to run."
-```
-
-Or with a generator (when allowlist logic is needed):
-
-```bash
-#!/bin/bash
-set -euo pipefail
-
-if [ -n "${BUILDKITE_PULL_REQUEST_REPO:-}" ] && \
-   [ "${BUILDKITE_PULL_REQUEST_REPO}" != "${BUILDKITE_REPO}" ]; then
-  buildkite-agent pipeline upload <<'YAML'
 steps:
   - block: ":lock: Approve fork build"
     prompt: "This build is from a fork. Review before allowing on our agents."
-  - label: "Upload main pipeline"
+  - label: "Upload reviewed pipeline"
     command: "buildkite-agent pipeline upload"
-YAML
-  exit 0
-fi
-
-buildkite-agent pipeline upload
 ```
 
-**Pass `--reject-secrets` to `pipeline upload`** to reject YAML containing values matching secret-like names (`*_TOKEN`, `*_SECRET`, `*_KEY`). Opt-in, disabled by default.
+Agent v3 supports `pipeline upload --reject-secrets`. Agent v4 rejects detected interpolated secrets by default. Neither check detects all literal secrets.
 
 **Kubernetes setups:** `pipeline upload` can be used to inject steps that run with higher-privilege service accounts. Audit which steps can call `pipeline upload` and what service accounts they run under.
-
-For the durable answer — cryptographic verification that uploaded YAML matches what was signed — see pipeline signing below and the **buildkite-secure-delivery** skill.
 
 ## Pipeline signing with dynamic uploads
 
 Pipeline signing verifies that uploaded YAML has not been tampered with. With dynamic pipelines, the agent signs YAML at upload time.
 
-When signing is enabled and verification fails for dynamically uploaded steps, check that the generator's signing context matches what the verifier expects. See the **buildkite-secure-delivery** skill for signing setup.
-
-For pipelines that need strong supply chain guarantees, signing is the durable answer — block-step gating is a stopgap.
+Keep signing keys away from untrusted code. A signature does not make a generator trustworthy. See [Signed pipelines](https://buildkite.com/docs/agent/self-hosted/security/signed-pipelines.md).
 
 ## Job priority on dynamically uploaded jobs
 

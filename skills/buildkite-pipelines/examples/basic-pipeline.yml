@@ -7,7 +7,7 @@
 
 steps:
   - label: ":hammer: Tests"
-    command: "npm test"
+    command: "npm ci && npm test"
     retry:
       automatic:
         - exit_status: -1
@@ -19,6 +19,6 @@ steps:
 
   - label: ":rocket: Deploy"
     command: "scripts/deploy.sh"
-    branches: "main"
+    if: build.branch == "main" && build.pull_request.id == null
     concurrency: 1
     concurrency_group: "deploy/production"

@@ -9,22 +9,25 @@ Generate pipeline YAML based on git diff. Useful for monorepos where only change
 ```python
 #!/usr/bin/env python3
 """Generate Buildkite pipeline steps for changed services."""
+from pathlib import Path
+import re
 import subprocess
-import sys
 import yaml
 
 def changed_files():
     result = subprocess.run(
-        ["git", "diff", "--name-only", "HEAD~1"],
+        ["git", "diff", "--name-only", "-z", "--no-renames", "HEAD~1", "HEAD"],
         capture_output=True, text=True, check=True
     )
-    return result.stdout.strip().split("\n")
+    return result.stdout.split("\0")
 
 def affected_services(files):
     services = set()
     for f in files:
         parts = f.split("/")
-        if len(parts) > 1 and parts[0] == "services":
+        if len(parts) > 2 and parts[0] == "services" and Path(*parts[:2]).is_dir():
+            if not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", parts[1]):
+                raise ValueError("Invalid service name")
             services.add(parts[1])
     return sorted(services)
 
@@ -63,7 +66,9 @@ Use in pipeline:
 ```yaml
 steps:
   - label: ":pipeline: Generate"
-    command: ".buildkite/generate-pipeline.py | buildkite-agent pipeline upload"
+    command: |
+      set -o pipefail
+      python3 .buildkite/generate-pipeline.py | buildkite-agent pipeline upload
 ```
 
 ## Dynamic Pipeline Generator (Bash)
@@ -74,12 +79,15 @@ Simpler alternative without Python dependency:
 #!/bin/bash
 set -euo pipefail
 
-CHANGED=$(git diff --name-only HEAD~1)
 STEPS=""
 
 for dir in services/*/; do
-  svc=$(basename "$dir")
-  if echo "$CHANGED" | grep -q "^services/$svc/"; then
+  [[ -d "$dir" ]] || continue
+  svc=${dir%/}
+  svc=${svc##*/}
+  [[ "$svc" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || exit 1
+  changed=$(git diff --name-only HEAD~1 HEAD -- "$dir")
+  if [[ -n "$changed" ]]; then
     STEPS="${STEPS}
   - label: ':test_tube: ${svc}'
     command: 'cd services/${svc} && make test'
@@ -101,14 +109,14 @@ fi
 
 ## if_changed Patterns
 
-Skip steps when relevant files haven't changed. Available on Buildkite-hosted agents:
+Use agent v3.109.0 or later for lists and `include`/`exclude` patterns:
 
 ### Basic include pattern
 
 ```yaml
 steps:
   - label: ":nodejs: Frontend tests"
-    command: "npm test"
+    command: "npm ci && npm test"
     if_changed:
       - "src/frontend/**"
       - "package.json"
@@ -122,7 +130,8 @@ steps:
   - label: ":hammer: Build"
     command: "make build"
     if_changed:
-      on_changes_excluding:
+      include: "**"
+      exclude:
         - "docs/**"
         - "*.md"
         - ".github/**"
@@ -153,7 +162,7 @@ steps:
 ```yaml
 steps:
   - label: "Test {{matrix.lang}} {{matrix.version}}"
-    command: "scripts/test-{{matrix.lang}}.sh"
+    command: "scripts/test-{{matrix.lang}}.sh {{matrix.version}}"
     matrix:
       setup:
         lang:
@@ -179,7 +188,7 @@ steps:
 ```yaml
 steps:
   - label: "Build {{matrix.arch}}"
-    command: "make build"
+    command: "make build ARCH={{matrix.arch}}"
     matrix:
       setup:
         arch:
@@ -226,13 +235,13 @@ steps:
   - wait
 
   - block: ":shipit: Deploy to production?"
-    branches: "main"
+    if: build.branch == "main" && build.pull_request.id == null
 
   - label: ":rocket: Deploy"
     command: |
       buildkite-agent artifact download "dist/*" .
       scripts/deploy.sh
-    branches: "main"
+    if: build.branch == "main" && build.pull_request.id == null
     concurrency: 1
     concurrency_group: "deploy/production"
 ```
@@ -244,21 +253,22 @@ Combine multiple plugins in a single step:
 ```yaml
 steps:
   - label: ":docker: Build and Test"
+    command: "make test"
+    secrets:
+      - DOCKER_PASSWORD
+      - BUILDKITE_ANALYTICS_TOKEN
     plugins:
       - docker-login#v2.1.0:
           username: myuser
           password-env: DOCKER_PASSWORD
       - docker-compose#v5.5.0:
-          build: app
-          image-repository: index.docker.io/org/repo
-          cache-from:
-            - "app:index.docker.io/org/repo:latest"
-      - test-collector#v2.0.0:
+          run: app
+      - test-collector#v1.12.0:
           files: "tmp/junit-*.xml"
           format: "junit"
 ```
 
-Plugins execute in order: login first, then compose build, then test collection.
+Mount the checkout in `app` so the collector can read JUnit files from the host. Restrict both secrets to trusted builds.
 
 ## Notification Routing
 
@@ -269,13 +279,13 @@ notify:
   - slack:
       channels:
         - "#deploys"
-      message: ":rocket: Deploy build {{build.number}} {{build.state}}"
+      message: ":rocket: Deploy build ${BUILDKITE_BUILD_NUMBER} finished"
     if: build.branch == "main"
 
   - slack:
       channels:
         - "#ci-alerts"
-      message: ":rotating_light: Build {{build.number}} failed on {{build.branch}}"
+      message: ":rotating_light: Build ${BUILDKITE_BUILD_NUMBER} failed on ${BUILDKITE_BRANCH}"
     if: build.state == "failed" && build.branch != "main"
 
   - email: "oncall@example.com"
