@@ -387,16 +387,19 @@ Or with a generator (when allowlist logic is needed):
 #!/bin/bash
 set -euo pipefail
 
-if [ "${BUILDKITE_PULL_REQUEST_REPO}" != "" ] && \
+if [ -n "${BUILDKITE_PULL_REQUEST_REPO:-}" ] && \
    [ "${BUILDKITE_PULL_REQUEST_REPO}" != "${BUILDKITE_REPO}" ]; then
   buildkite-agent pipeline upload <<'YAML'
 steps:
   - block: ":lock: Approve fork build"
     prompt: "This build is from a fork. Review before allowing on our agents."
+  - label: "Upload main pipeline"
+    command: "buildkite-agent pipeline upload"
 YAML
+  exit 0
 fi
 
-buildkite-agent pipeline upload  # main pipeline; appears after the block
+buildkite-agent pipeline upload
 ```
 
 **Pass `--reject-secrets` to `pipeline upload`** to reject YAML containing values matching secret-like names (`*_TOKEN`, `*_SECRET`, `*_KEY`). Opt-in, disabled by default.
