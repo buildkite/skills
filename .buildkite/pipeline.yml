@@ -1,4 +1,10 @@
 steps:
+  - label: ":go: go test"
+    command: go test ./...
+    plugins:
+      - docker#v5.13.0:
+          image: golang:1.22
+
   - label: ":kiro: power-up-to-date"
     if: build.pull_request.id != null
     command: |
