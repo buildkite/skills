@@ -74,7 +74,7 @@ Skills organized by what you are trying to accomplish.
 |-------|-----------|-------------|
 | **Pipelines** | [skills/buildkite-pipelines/](skills/buildkite-pipelines/SKILL.md) | Pipeline YAML, step types, plugins, caching, parallelism, dynamic pipelines, matrix builds, artifacts, hooks |
 | **Migration** | [skills/buildkite-migration/](skills/buildkite-migration/SKILL.md) | CI migration planning, converting from GitHub Actions, Jenkins, CircleCI, Bitbucket Pipelines, GitLab CI using `bk pipeline convert` |
-| **Build Failures** | [skills/buildkite-build-failures/](skills/buildkite-build-failures/SKILL.md) | Diagnosing failed, failing, and stuck builds from job states, logs, failed tests, and artifacts with the Buildkite MCP server or `bk` |
+| **Build Failures** | [skills/buildkite-build-failures/](skills/buildkite-build-failures/SKILL.md) | Diagnosing failed, failing, and stuck builds from job states, logs, failed tests, and artifacts with the Buildkite MCP server |
 
 ### Cross-Cutting Skills
 
